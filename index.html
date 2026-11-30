@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#101114">
+    <title>Market — Stock explorer</title>
+    <!-- Bootstrap provides a small responsive layout foundation. -->
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link href="styles.css" rel="stylesheet">
+  </head>
+  <body>
+    <main class="container market-shell">
+      <header class="topbar d-flex justify-content-between align-items-center">
+        <a class="brand" href="#" aria-label="Market home"><span class="brand-mark">m</span> market<span class="brand-dot">.</span></a>
+        <span class="market-status"><span class="status-dot"></span> MARKET OVERVIEW</span>
+        <span class="demo-tag">DEMO DATA</span>
+      </header>
+
+      <section class="dashboard" aria-labelledby="page-title">
+        <div class="section-kicker">YOUR MARKET, IN MOTION <span>✳</span></div>
+        <h1 id="page-title">One chart. <em>Every move.</em></h1>
+        <p class="intro">A closer look at the companies shaping tomorrow.</p>
+
+        <article class="stock-card" aria-live="polite">
+          <div class="stock-top d-flex align-items-center justify-content-between">
+            <div class="company-lockup">
+              <div class="company-icon" id="company-icon">A</div>
+              <div><h2 id="company-name">Apple Inc.</h2><span class="ticker" id="ticker">NASDAQ · AAPL</span></div>
+            </div>
+            <div class="navigation d-flex align-items-center">
+              <span class="counter" id="counter">01 <span>/ 05</span></span>
+              <button class="arrow-button" id="previous" aria-label="Previous stock">←</button>
+              <button class="arrow-button" id="next" aria-label="Next stock">→</button>
+            </div>
+          </div>
+
+          <div class="price-row d-flex flex-wrap align-items-end justify-content-between">
+            <div><div class="price" id="price">$213.07</div><div class="price-note">Illustrative price <span>·</span> USD</div></div>
+            <div class="change-pill" id="change">↗ &nbsp; +2.46%</div>
+          </div>
+
+          <div class="chart-wrap">
+            <div class="chart-label">PRICE PERFORMANCE <span>·</span> SAMPLE DATA</div>
+            <svg class="chart" viewBox="0 0 760 240" preserveAspectRatio="none" role="img" aria-label="Illustrative stock price chart">
+              <defs>
+                <linearGradient id="chart-fill" x1="0" x2="0" y1="0" y2="1">
+                  <stop offset="0%" stop-color="var(--chart-color)" stop-opacity=".24" />
+                  <stop offset="100%" stop-color="var(--chart-color)" stop-opacity="0" />
+                </linearGradient>
+              </defs>
+              <g class="grid-lines"><line x1="0" y1="40" x2="760" y2="40"/><line x1="0" y1="100" x2="760" y2="100"/><line x1="0" y1="160" x2="760" y2="160"/><line x1="0" y1="220" x2="760" y2="220"/></g>
+              <path class="chart-area" id="chart-area" d=""></path>
+              <path class="chart-line" id="chart-line" d=""></path>
+              <circle class="chart-point" id="chart-point" cx="0" cy="0" r="5"></circle>
+            </svg>
+            <div class="time-labels"><span>09:30</span><span>11:00</span><span>12:30</span><span>14:00</span><span>16:00</span></div>
+          </div>
+
+          <footer class="card-footer d-flex justify-content-between align-items-center">
+            <span>Market session <strong>·</strong> Sample view</span>
+            <span>USD <span class="footer-dot">●</span></span>
+          </footer>
+        </article>
+        <p class="disclaimer">Prices and charts are illustrative sample data, not live market quotes.</p>
+      </section>
+      <footer class="page-footer"><span>MARKET NOTES <span>—</span> A SIMPLE STOCK EXPLORER</span><span>BUILT FOR THE CURIOUS <span>✳</span></span></footer>
+    </main>
+    <script src="script.js"></script>
+  </body>
+</html>
