@@ -1,0 +1,4 @@
+# Claude API client; imported only when the AI features are configured.
+anthropic==2.16.0
+# IANA time-zone data for Europe/Zurich on Windows.
+tzdata==2026.6

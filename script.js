@@ -1,76 +1,376 @@
-// Sample stock data keeps this starter page self-contained and predictable.
-const stocks = [
-  { name: "Apple Inc.", ticker: "NASDAQ · AAPL", price: 213.07, change: 2.46, color: "#b7f36b", points: [72, 66, 75, 58, 64, 46, 55, 39, 48, 30, 42, 19, 26, 13, 23, 8] },
-  { name: "NVIDIA Corporation", ticker: "NASDAQ · NVDA", price: 138.85, change: 3.18, color: "#a4ed70", points: [78, 70, 76, 61, 68, 51, 56, 44, 49, 32, 39, 28, 33, 17, 22, 10] },
-  { name: "Microsoft Corporation", ticker: "NASDAQ · MSFT", price: 428.76, change: 1.24, color: "#70d9c2", points: [72, 77, 65, 69, 58, 63, 48, 54, 43, 47, 33, 40, 27, 31, 18, 22] },
-  { name: "Amazon.com, Inc.", ticker: "NASDAQ · AMZN", price: 201.45, change: -0.82, color: "#f4b65f", points: [22, 30, 26, 42, 35, 48, 40, 56, 49, 62, 54, 69, 63, 78, 68, 84] },
-  { name: "Alphabet Inc.", ticker: "NASDAQ · GOOGL", price: 176.82, change: 0.67, color: "#8fb6ff", points: [65, 58, 68, 55, 61, 46, 52, 39, 45, 33, 41, 28, 35, 22, 28, 17] }
+// Exploration stocks are not holdings. Saved positions are loaded from SQLite.
+const exploreStocks = [
+  { symbol: "AAPL", name: "Apple" },
+  { symbol: "MSFT", name: "Microsoft" },
+  { symbol: "NVDA", name: "NVIDIA" },
+  { symbol: "AMZN", name: "Amazon" },
+  { symbol: "GOOGL", name: "Alphabet" }
 ];
+let stocks = [...exploreStocks];
 
 const byId = (id) => document.getElementById(id);
-const line = byId("chart-line");
-const area = byId("chart-area");
-let currentIndex = 0;
-let visiblePoints = [...stocks[0].points];
-let animationFrame = 0;
+const rangeButtons = document.querySelectorAll("[data-range]");
+let selectedIndex = 0;
+let selectedRange = "1mo";
+let pendingRequest = null;
+let requestNumber = 0;
+let currentChart = null;
 
-// Turn the sample values into points on the chart's viewBox.
-function makePath(values) {
-  return values.map((value, index) => {
-    const x = (index / (values.length - 1)) * 760;
-    const y = 12 + (value / 100) * 205;
-    return `${index === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`;
-  }).join(" ");
+// A native select keeps all company names available without a permanent list.
+function renderStockOptions() {
+  const select = byId("stock-select");
+  select.replaceChildren();
+  for (const [label, owned] of [["Portfolio", true], ["Explore", false]]) {
+    const matches = stocks.filter((stock) => Boolean(stock.position) === owned);
+    if (!matches.length) continue;
+    const group = document.createElement("optgroup");
+    group.label = label;
+    matches.forEach((stock) => {
+      const option = document.createElement("option");
+      option.value = stock.symbol;
+      option.textContent = stock.name + " (" + stock.symbol + ")";
+      group.append(option);
+    });
+    select.append(group);
+  }
+  select.value = stocks[selectedIndex].symbol;
 }
 
-// Morph between chart shapes so the line glides to its new values.
-function animateChart(nextPoints) {
-  cancelAnimationFrame(animationFrame);
-  const startPoints = [...visiblePoints];
-  const startedAt = performance.now();
-  const duration = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 1 : 700;
+function applyPositions(positions, preferredSymbol) {
+  const previousSymbol = stocks[selectedIndex]?.symbol;
+  const owned = positions.map((position) => ({
+    symbol: position.symbol, name: position.name, position
+  }));
+  stocks = [...owned, ...exploreStocks.filter((stock) => !owned.some((item) => item.symbol === stock.symbol))];
+  selectedIndex = Math.max(0, stocks.findIndex((stock) => stock.symbol === (preferredSymbol || previousSymbol)));
+  renderStockOptions();
+  updateSelection();
+  assistant.updatePositions(positions);
+  // Rebuilding the portfolio must also replace any request for the previous selection.
+  if (pendingRequest || !currentChart || stocks[selectedIndex].symbol !== currentChart.data.symbol) loadMarketData();
+  else commitCompany(stocks[selectedIndex], 1);
+}
 
-  function draw(now) {
-    const progress = Math.min((now - startedAt) / duration, 1);
-    const eased = 1 - Math.pow(1 - progress, 3);
-    const framePoints = startPoints.map((point, index) => point + (nextPoints[index] - point) * eased);
-    const path = makePath(framePoints);
-    const lastY = 12 + (framePoints[framePoints.length - 1] / 100) * 205;
+function selectSymbol(symbol) {
+  const index = stocks.findIndex((stock) => stock.symbol === symbol);
+  if (index < 0) return;
+  selectStock(index);
+  byId("stock-select").focus({ preventScroll: true });
+}
 
-    line.setAttribute("d", path);
-    area.setAttribute("d", `${path} L 760 240 L 0 240 Z`);
-    byId("chart-point").setAttribute("cy", lastY.toFixed(1));
+function updateSelection() {
+  const stock = stocks[selectedIndex];
+  byId("stock-select").value = stock.symbol;
+  rangeButtons.forEach((button) => {
+    button.setAttribute("aria-pressed", String(button.dataset.range === selectedRange));
+  });
+  updateIndicators();
+}
 
-    if (progress < 1) animationFrame = requestAnimationFrame(draw);
-    else visiblePoints = [...nextPoints];
+function updateIndicators() {
+  motion.moveSelection(byId("range-selection"),
+    document.querySelector('[data-range][aria-pressed="true"]'));
+}
+
+function commitCompany(stock, direction) {
+  const changed = byId("stock-symbol").textContent !== stock.symbol;
+  byId("company-name").textContent = stock.name;
+  byId("company-name").title = stock.name;
+  byId("stock-symbol").textContent = stock.symbol;
+  assistant.selectStock(stock.symbol);
+  byId("stock-position").textContent = String(stocks.findIndex((item) => item.symbol === stock.symbol) + 1).padStart(2, "0") + " / " + String(stocks.length).padStart(2, "0");
+  renderPositionSummary(stock.symbol);
+  if (changed) motion.revealDetails(direction);
+}
+
+function selectStock(index, direction = index >= selectedIndex ? 1 : -1) {
+  if (index === selectedIndex && (pendingRequest || currentChart?.data.symbol === stocks[index].symbol)) return;
+  selectedIndex = index;
+  updateSelection();
+  loadMarketData({ direction });
+}
+
+function navigateStock(direction) {
+  selectStock((selectedIndex + direction + stocks.length) % stocks.length, direction);
+}
+
+// Requests are cancelled on every selection change. Late responses cannot replace a newer chart.
+async function loadMarketData({ direction = 1, background = false } = {}) {
+  if (pendingRequest) pendingRequest.abort();
+  const controller = new AbortController();
+  pendingRequest = controller;
+  const number = ++requestNumber;
+  const stock = stocks[selectedIndex];
+  const range = selectedRange;
+  const timeout = window.setTimeout(() => controller.abort(), 25000);
+  const isRefresh = currentChart?.data.symbol === stock.symbol && currentChart?.data.range === range;
+  byId("market-data").setAttribute("aria-busy", "true");
+  byId("refresh").disabled = true;
+  hideTooltip();
+  byId("market-data").classList.remove("is-pending");
+  byId("chart-content").dataset.waiting = "false";
+  if (currentChart) byId("chart-message").hidden = true;
+  byId("chart-content").setAttribute("aria-hidden", String(!isRefresh));
+  byId("chart-message").classList.remove("is-error");
+  byId("chart-message").querySelector(".loading-indicator").hidden = false;
+  byId("chart-message").querySelector("p").textContent = "Loading " + stock.name + " price history…";
+  if (!background) motion.refreshIcon();
+  if (!currentChart) {
+    byId("chart-content").hidden = true;
+    byId("chart-message").hidden = false;
+  }
+  // Fast cached responses should never flash a spinner or clear the chart.
+  // During a longer request the previous company label stays with its old data.
+  const loadingDelay = window.setTimeout(() => {
+    if (number !== requestNumber || background) return;
+    document.querySelector(".detail-panel").dataset.loading = "true";
+    if (isRefresh) return;
+    byId("market-data").classList.add("is-pending");
+    byId("chart-content").dataset.waiting = "true";
+    byId("chart-message").hidden = false;
+  }, 180);
+  byId("data-status").textContent = isRefresh ? "Checking for updated prices…" : "Loading " + stock.name + " from Yahoo Finance…";
+  byId("data-status").classList.remove("is-stale");
+
+  try {
+    if (location.protocol === "file:") {
+      throw new Error("Start the Python server and open http://localhost:8000 to load market data.");
+    }
+    const query = new URLSearchParams({ symbol: stock.symbol, range });
+    const response = await fetch("/api/chart?" + query, {
+      signal: controller.signal,
+      cache: "no-store"
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Market data could not be loaded.");
+    if (number !== requestNumber) return;
+    if (data.symbol !== stock.symbol || data.range !== range ||
+        !Number.isFinite(data.price) || !Array.isArray(data.points) || data.points.length < 2) {
+      throw new Error("The data provider returned an incomplete quote or chart.");
+    }
+
+    window.clearTimeout(loadingDelay);
+    byId("market-data").classList.remove("is-pending");
+    byId("chart-content").dataset.waiting = "false";
+    commitCompany(stock, direction);
+    renderQuote(data, direction);
+    renderChart(data);
+    byId("chart-message").hidden = true;
+    byId("chart-content").hidden = false;
+    byId("chart-content").setAttribute("aria-hidden", "false");
+    const retrieved = formatDate(data.fetchedAt, data.timezone, { hour: "2-digit", minute: "2-digit" });
+    byId("data-status").textContent = data.stale
+      ? "Connection unavailable. Showing saved data from " +
+        formatDate(data.fetchedAt, data.timezone, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) + "."
+      : "Retrieved at " + retrieved + " · " + (data.cached ? "Saved response" : "Updated from Yahoo Finance") +
+        " · Checks every minute";
+    byId("data-status").classList.toggle("is-stale", data.stale);
+
+  } catch (error) {
+    if (number !== requestNumber) return;
+    const message = controller.signal.aborted
+      ? "The request timed out. Use Refresh data to try again."
+      : (error instanceof TypeError || error instanceof SyntaxError
+        ? "Cannot reach the market service. Check that the Python server is running, then try Refresh data."
+        : error.message);
+    if (isRefresh) {
+      byId("chart-message").hidden = true;
+      byId("data-status").textContent = "Update failed. Showing previously loaded data. " + message;
+      byId("data-status").classList.add("is-stale");
+    } else {
+      currentChart = null;
+      motion.clearChart();
+      commitCompany(stock, direction);
+      motion.clearPrice(byId("price"));
+      byId("price").textContent = "—";
+      byId("change").textContent = "—";
+      byId("change").className = "change neutral";
+      byId("quote-time").textContent = "Latest available data · May be delayed";
+      byId("chart-content").hidden = true;
+      byId("chart-message").hidden = false;
+      byId("chart-message").classList.add("is-error");
+      byId("chart-message").querySelector(".loading-indicator").hidden = true;
+      byId("chart-message").querySelector("p").textContent = message;
+      byId("data-status").textContent = "No market data available. Try refreshing.";
+    }
+  } finally {
+    window.clearTimeout(timeout);
+    window.clearTimeout(loadingDelay);
+    if (number === requestNumber) {
+      pendingRequest = null;
+      byId("market-data").setAttribute("aria-busy", "false");
+      byId("refresh").disabled = false;
+      document.querySelector(".detail-panel").dataset.loading = "false";
+      byId("market-data").classList.remove("is-pending");
+      byId("chart-content").dataset.waiting = "false";
+    }
+  }
+}
+
+function formatDate(timestamp, timeZone, options) {
+  return new Intl.DateTimeFormat("en-GB", { ...options, timeZone }).format(new Date(timestamp * 1000));
+}
+
+function formatMoney(value, currency) {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency", currency, minimumFractionDigits: 2,
+    maximumFractionDigits: Number(value) > 0 && Number(value) < 1 ? 8 : 2
+  }).format(value);
+}
+
+function renderPositionSummary(symbol) {
+  const position = portfolio.getPosition(symbol);
+  byId("position-summary").hidden = !position;
+  if (!position) return;
+  byId("holding-quantity").textContent = new Intl.NumberFormat("en-US", { maximumFractionDigits: 8 }).format(position.quantity);
+  byId("holding-price-label").textContent = "Average cost (" + position.currency + ")";
+  byId("holding-cost-label").textContent = "Invested (" + position.currency + ")";
+  byId("holding-price").textContent = formatMoney(position.averagePrice, position.currency);
+  byId("holding-cost").textContent = formatMoney(position.costBasis, position.currency);
+}
+
+function renderQuote(data, direction) {
+  byId("currency").textContent = data.currency;
+  motion.replacePrice(byId("price"), formatMoney(data.price, data.currency), direction);
+  const hasChange = Number.isFinite(data.change) && Number.isFinite(data.changePercent);
+  const change = byId("change");
+  change.className = "change";
+  if (hasChange) {
+    const sign = data.change >= 0 ? "+" : "−";
+    change.textContent = sign + Math.abs(data.change).toFixed(2) + " (" +
+      sign + Math.abs(data.changePercent).toFixed(2) + "%)";
+    change.classList.toggle("negative", data.change < 0);
+    change.classList.toggle("neutral", data.change === 0);
+  } else {
+    change.textContent = "Change unavailable";
+    change.classList.add("neutral");
+  }
+  byId("quote-time").textContent = formatDate(data.marketTime, data.timezone, {
+    day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZoneName: "short"
+  }) + " · May be delayed";
+}
+
+// Plot every returned observation against its real timestamp and price.
+// Padding prevents the highest and lowest prices from touching the chart edges.
+function renderChart(data) {
+  const points = data.points;
+  const prices = points.map((point) => point.close);
+  const low = Math.min(...prices);
+  const high = Math.max(...prices);
+  const padding = Math.max((high - low) * 0.12, high * 0.001, 0.01);
+  const bottom = low - padding;
+  const top = high + padding;
+  const firstTime = points[0].time;
+  const lastTime = points[points.length - 1].time;
+  const coordinates = points.map((point) => ({
+    x: (point.time - firstTime) / (lastTime - firstTime) * 900,
+    y: (top - point.close) / (top - bottom) * 300
+  }));
+  byId("chart-content").classList.toggle("is-negative", prices[prices.length - 1] < prices[0]);
+  byId("chart-title").textContent = stocks[selectedIndex].name + ": " + points.length +
+    " price observations, from " + formatMoney(prices[0], data.currency) + " to " +
+    formatMoney(prices[prices.length - 1], data.currency) + ".";
+  currentChart = { data, coordinates };
+  renderAxes(data, top, bottom);
+  motion.chart(coordinates);
+}
+
+function renderAxes(data, top, bottom) {
+  const priceAxis = byId("price-axis");
+  const dateAxis = byId("date-axis");
+  priceAxis.replaceChildren();
+  dateAxis.replaceChildren();
+  const decimals = Math.min(6, Math.max(2, Math.ceil(-Math.log10((top - bottom) / 4)) + 1));
+  for (let index = 0; index < 5; index++) {
+    const label = document.createElement("span");
+    label.textContent = (top - (top - bottom) * index / 4).toLocaleString("en-US", {
+      minimumFractionDigits: decimals, maximumFractionDigits: decimals
+    });
+    priceAxis.append(label);
   }
 
-  animationFrame = requestAnimationFrame(draw);
+  // Label actual observations so weekends and market closing hours aren't invented.
+  for (let index = 0; index < 4; index++) {
+    const point = data.points[Math.round(index * (data.points.length - 1) / 3)];
+    const first = data.points[0].time;
+    const last = data.points[data.points.length - 1].time;
+    const label = document.createElement("span");
+    label.style.left = ((point.time - first) / (last - first) * 100) + "%";
+    label.textContent = formatDate(point.time, data.timezone,
+      selectedRange === "1d" ? { hour: "2-digit", minute: "2-digit" } : { day: "numeric", month: "short" });
+    dateAxis.append(label);
+  }
 }
 
-// Update all stock details together so the displayed price and graph stay in sync.
-function showStock(index) {
-  currentIndex = (index + stocks.length) % stocks.length;
-  const stock = stocks[currentIndex];
-  document.documentElement.style.setProperty("--chart-color", stock.color);
-  byId("company-icon").textContent = stock.name.charAt(0);
-  byId("company-name").textContent = stock.name;
-  byId("ticker").textContent = stock.ticker;
-  byId("price").textContent = `$${stock.price.toFixed(2)}`;
-  byId("counter").innerHTML = `${String(currentIndex + 1).padStart(2, "0")} <span>/ ${String(stocks.length).padStart(2, "0")}</span>`;
-  byId("change").textContent = `${stock.change >= 0 ? "↗" : "↘"}   ${stock.change > 0 ? "+" : ""}${stock.change.toFixed(2)}%`;
-  byId("change").classList.toggle("negative", stock.change < 0);
-  byId("chart-point").setAttribute("cx", "760");
-  animateChart(stock.points);
+function showTooltip(event) {
+  if (!currentChart || motion.isChartAnimating() || pendingRequest) return;
+  const bounds = byId("plot").getBoundingClientRect();
+  const x = Math.max(0, Math.min(900, (event.clientX - bounds.left) / bounds.width * 900));
+  const { data, coordinates } = currentChart;
+  let index = 0;
+  coordinates.forEach((point, candidate) => {
+    if (Math.abs(point.x - x) < Math.abs(coordinates[index].x - x)) index = candidate;
+  });
+  const point = coordinates[index];
+  byId("chart-cursor").setAttribute("visibility", "visible");
+  byId("cursor-line").setAttribute("x1", point.x);
+  byId("cursor-line").setAttribute("x2", point.x);
+  byId("cursor-dot").setAttribute("cx", point.x);
+  byId("cursor-dot").setAttribute("cy", point.y);
+  byId("tooltip-date").textContent = formatDate(data.points[index].time, data.timezone, {
+    day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit"
+  });
+  byId("tooltip-price").textContent = formatMoney(data.points[index].close, data.currency);
+  const tooltip = byId("chart-tooltip");
+  tooltip.hidden = false;
+  const halfWidth = tooltip.offsetWidth / 2 + 5;
+  tooltip.style.left = Math.max(halfWidth, Math.min(bounds.width - halfWidth, point.x / 900 * bounds.width)) + "px";
 }
 
-byId("previous").addEventListener("click", () => showStock(currentIndex - 1));
-byId("next").addEventListener("click", () => showStock(currentIndex + 1));
+function hideTooltip() {
+  byId("chart-cursor").setAttribute("visibility", "hidden");
+  byId("chart-tooltip").hidden = true;
+}
 
-// Arrow keys make browsing the sample companies quick and accessible.
+byId("previous").addEventListener("click", () => navigateStock(-1));
+byId("next").addEventListener("click", () => navigateStock(1));
+byId("stock-select").addEventListener("change", (event) => selectSymbol(event.target.value));
+byId("refresh").addEventListener("click", () => loadMarketData());
+rangeButtons.forEach((button) => {
+  button.addEventListener("click", () => {
+    if (selectedRange === button.dataset.range) return;
+    const direction = [...rangeButtons].indexOf(button) > [...rangeButtons].findIndex((item) => item.dataset.range === selectedRange) ? 1 : -1;
+    selectedRange = button.dataset.range;
+    updateSelection();
+    loadMarketData({ direction });
+  });
+});
+byId("plot").addEventListener("pointermove", showTooltip);
+byId("plot").addEventListener("pointerdown", showTooltip);
+byId("plot").addEventListener("pointerleave", hideTooltip);
+byId("plot").addEventListener("pointercancel", hideTooltip);
+
+// Keep typing and native button keyboard controls intact.
 document.addEventListener("keydown", (event) => {
-  if (event.key === "ArrowLeft") showStock(currentIndex - 1);
-  if (event.key === "ArrowRight") showStock(currentIndex + 1);
+  if (byId("position-dialog").open || event.altKey || event.ctrlKey || event.metaKey ||
+      event.target.closest("input, textarea, select, [contenteditable], .stock-search, .assistant-panel")) return;
+  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    event.preventDefault();
+    navigateStock(event.key === "ArrowLeft" ? -1 : 1);
+  }
 });
 
-showStock(currentIndex);
+// Refresh while the page is visible; the backend's SQLite cache limits provider calls.
+window.setInterval(() => {
+  if (!document.hidden && !pendingRequest && location.protocol !== "file:") loadMarketData({ background: true });
+}, 60000);
+
+renderStockOptions();
+updateSelection();
+const indicatorObserver = new ResizeObserver(updateIndicators);
+indicatorObserver.observe(document.querySelector(".range-picker"));
+motion.enterPage();
+assistant.init();
+portfolio.init({ onChange: applyPositions, onSelect: selectSymbol }).finally(() => {
+  if (!currentChart && !pendingRequest) loadMarketData();
+});

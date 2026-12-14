@@ -3,69 +3,209 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#101114">
-    <title>Market — Stock explorer</title>
-    <!-- Bootstrap provides a small responsive layout foundation. -->
+    <meta name="theme-color" content="#eef3f1">
+    <meta name="description" content="Asset Tracker — a focused view of stock prices and market performance.">
+    <title>Asset Tracker — Market overview</title>
+    <!-- Bootstrap supplies layout utilities; styles.css defines our visual design. -->
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
     <link href="styles.css" rel="stylesheet">
+    <script src="motion.js" defer></script>
+    <script src="stock-search.js" defer></script>
+    <script src="portfolio.js" defer></script>
+    <script src="assistant.js" defer></script>
+    <script src="script.js" defer></script>
   </head>
   <body>
-    <main class="container market-shell">
-      <header class="topbar d-flex justify-content-between align-items-center">
-        <a class="brand" href="#" aria-label="Market home"><span class="brand-mark">m</span> market<span class="brand-dot">.</span></a>
-        <span class="market-status"><span class="status-dot"></span> MARKET OVERVIEW</span>
-        <span class="demo-tag">DEMO DATA</span>
-      </header>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/" aria-label="Asset Tracker home">
+          <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+          Asset Tracker
+        </a>
+        <div class="stock-search">
+          <label class="filter-field">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
+            <input id="stock-search" type="text" enterkeyhint="search" role="combobox" placeholder="Company or symbol…" aria-label="Search stocks by company or symbol" aria-autocomplete="list" aria-haspopup="listbox" aria-controls="search-results-list" aria-expanded="false" maxlength="80" autocomplete="off" spellcheck="false">
+            <span id="search-spinner" class="search-spinner" aria-hidden="true" hidden></span>
+            <button id="search-clear" class="search-clear" type="button" aria-label="Clear search" hidden>&#215;</button>
+            <kbd id="search-shortcut" class="search-shortcut" aria-hidden="true">/</kbd>
+          </label>
+          <section id="search-results" class="search-results" aria-label="Stock search results" hidden>
+            <div class="search-results-header"><span>Stock search</span><span id="search-count" class="search-count" hidden></span><button id="search-close" class="search-close" type="button" aria-label="Close search results">&#215;</button></div>
+            <p id="search-status" class="search-status" role="status"></p>
+            <p id="search-suggestion" class="search-suggestion" hidden></p>
+            <p id="search-hint" class="search-hint" hidden>Try AAPL, NVIDIA or Nestlé.</p>
+            <button id="search-retry" class="search-retry" type="button" hidden>Try again</button>
+            <ul id="search-results-list" class="search-results-list" role="listbox" aria-label="Stock listings"></ul>
+            <div class="search-footer" aria-hidden="true"><span><kbd>↑↓</kbd> Navigate</span><span><kbd>Enter</kbd> Select</span><span><kbd>Esc</kbd> Close</span></div>
+          </section>
+        </div>
+        <button id="refresh" class="secondary-button" type="button" aria-label="Refresh market data">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 18 17"/></svg>
+          <span>Refresh data</span>
+        </button>
+      </div>
+    </header>
 
-      <section class="dashboard" aria-labelledby="page-title">
-        <div class="section-kicker">YOUR MARKET, IN MOTION <span>✳</span></div>
-        <h1 id="page-title">One chart. <em>Every move.</em></h1>
-        <p class="intro">A closer look at the companies shaping tomorrow.</p>
+    <main id="main" class="app-shell" tabindex="-1">
+      <h1 class="visually-hidden">Market overview</h1>
+      <p id="portfolio-status" class="portfolio-status" role="status">Loading portfolio…</p>
 
-        <article class="stock-card" aria-live="polite">
-          <div class="stock-top d-flex align-items-center justify-content-between">
-            <div class="company-lockup">
-              <div class="company-icon" id="company-icon">A</div>
-              <div><h2 id="company-name">Apple Inc.</h2><span class="ticker" id="ticker">NASDAQ · AAPL</span></div>
+      <!-- New modules can join this grid without changing the chart proportions. -->
+      <div class="workspace">
+        <section class="detail-panel" aria-labelledby="company-name">
+          <div id="market-data" class="market-data" aria-busy="true">
+            <div class="stock-overview">
+              <div class="company-heading">
+                <div class="stock-choice">
+                  <label class="control-label" for="stock-select">Stock</label>
+                  <select id="stock-select" class="stock-select" aria-label="Choose a stock">
+                    <option value="AAPL">Apple (AAPL)</option>
+                  </select>
+                </div>
+                <span id="company-name" class="visually-hidden">Apple</span>
+              </div>
+              <div class="quote-row">
+                <p class="field-label"><span id="stock-symbol" class="stock-symbol">AAPL</span> · Latest price <span id="currency">USD</span></p>
+                <div class="price-stack"><div id="price" class="price">—</div></div>
+              </div>
+              <div class="quote-change"><p id="change" class="change">—</p><p class="field-label">vs. previous close</p></div>
             </div>
-            <div class="navigation d-flex align-items-center">
-              <span class="counter" id="counter">01 <span>/ 05</span></span>
-              <button class="arrow-button" id="previous" aria-label="Previous stock">←</button>
-              <button class="arrow-button" id="next" aria-label="Next stock">→</button>
+
+            <div class="chart-toolbar">
+              <h3 class="visually-hidden">Price history</h3>
+              <div class="stock-navigation">
+                <button id="previous" class="icon-button" type="button" aria-label="Previous stock">&#8592;</button>
+                <span id="stock-position" class="stock-position">01 / 05</span>
+                <button id="next" class="icon-button" type="button" aria-label="Next stock">&#8594;</button>
+              </div>
+              <div class="range-picker" role="group" aria-label="Chart time range">
+                <span id="range-selection" class="range-selection" aria-hidden="true"></span>
+                <button type="button" data-range="1d" aria-pressed="false">1D</button>
+                <button type="button" data-range="1mo" aria-pressed="true">1M</button>
+                <button type="button" data-range="6mo" aria-pressed="false">6M</button>
+                <button type="button" data-range="1y" aria-pressed="false">1Y</button>
+              </div>
             </div>
+
+            <div id="chart-container" class="chart-container">
+              <div id="chart-content" class="chart-content" hidden>
+                <div class="plot-grid">
+                  <div id="plot" class="plot">
+                    <svg id="chart" class="chart" viewBox="0 0 900 300" preserveAspectRatio="none" role="img" aria-labelledby="chart-title">
+                      <title id="chart-title">Stock price history</title>
+                      <defs>
+                        <linearGradient id="chart-fill" x1="0" x2="0" y1="0" y2="1">
+                          <stop offset="0%" stop-color="var(--chart-tone)" stop-opacity=".16"/>
+                          <stop offset="100%" stop-color="var(--chart-tone)" stop-opacity="0"/>
+                        </linearGradient>
+                        <clipPath id="chart-reveal"><rect id="chart-reveal-rect" x="-4" y="-4" width="908" height="308"/></clipPath>
+                      </defs>
+                      <g class="grid-lines"><path d="M0 0H900 M0 75H900 M0 150H900 M0 225H900 M0 300H900"/></g>
+                      <g id="chart-stage" clip-path="url(#chart-reveal)">
+                        <path id="chart-area" class="chart-area" d=""/>
+                        <path id="chart-line" class="chart-line" d=""/>
+                        <circle id="chart-endpoint" class="chart-endpoint" r="4" cx="900" cy="150"/>
+                      </g>
+                      <g id="chart-cursor" class="chart-cursor" visibility="hidden"><line id="cursor-line" y1="0" y2="300"/><circle id="cursor-dot" r="4"/></g>
+                    </svg>
+                    <div id="chart-tooltip" class="chart-tooltip" hidden><span id="tooltip-date"></span><strong id="tooltip-price"></strong></div>
+                  </div>
+                  <div id="price-axis" class="price-axis" aria-hidden="true"></div>
+                </div>
+                <div id="date-axis" class="date-axis" aria-hidden="true"></div>
+              </div>
+              <div id="chart-message" class="chart-message" role="status"><span class="loading-indicator" aria-hidden="true"></span><p>Loading market data…</p></div>
+            </div>
+
+            <p id="data-status" class="data-status" role="status">Connecting to Yahoo Finance…</p>
+            <section id="position-summary" class="position-summary" aria-labelledby="position-summary-title" hidden>
+              <h3 id="position-summary-title">Your position</h3>
+              <dl class="position-facts">
+                <div><dt>Shares</dt><dd id="holding-quantity"></dd></div>
+                <div><dt id="holding-price-label">Average cost</dt><dd id="holding-price"></dd></div>
+                <div><dt id="holding-cost-label">Invested</dt><dd id="holding-cost"></dd></div>
+              </dl>
+            </section>
           </div>
 
-          <div class="price-row d-flex flex-wrap align-items-end justify-content-between">
-            <div><div class="price" id="price">$213.07</div><div class="price-note">Illustrative price <span>·</span> USD</div></div>
-            <div class="change-pill" id="change">↗ &nbsp; +2.46%</div>
-          </div>
+          <footer class="detail-footer"><span>Source: <a href="https://finance.yahoo.com/" target="_blank" rel="noopener noreferrer">Yahoo Finance &#8599;</a></span><span id="quote-time">Latest available data · May be delayed</span></footer>
+        </section>
 
-          <div class="chart-wrap">
-            <div class="chart-label">PRICE PERFORMANCE <span>·</span> SAMPLE DATA</div>
-            <svg class="chart" viewBox="0 0 760 240" preserveAspectRatio="none" role="img" aria-label="Illustrative stock price chart">
-              <defs>
-                <linearGradient id="chart-fill" x1="0" x2="0" y1="0" y2="1">
-                  <stop offset="0%" stop-color="var(--chart-color)" stop-opacity=".24" />
-                  <stop offset="100%" stop-color="var(--chart-color)" stop-opacity="0" />
-                </linearGradient>
-              </defs>
-              <g class="grid-lines"><line x1="0" y1="40" x2="760" y2="40"/><line x1="0" y1="100" x2="760" y2="100"/><line x1="0" y1="160" x2="760" y2="160"/><line x1="0" y1="220" x2="760" y2="220"/></g>
-              <path class="chart-area" id="chart-area" d=""></path>
-              <path class="chart-line" id="chart-line" d=""></path>
-              <circle class="chart-point" id="chart-point" cx="0" cy="0" r="5"></circle>
-            </svg>
-            <div class="time-labels"><span>09:30</span><span>11:00</span><span>12:30</span><span>14:00</span><span>16:00</span></div>
+        <aside class="assistant-panel" aria-labelledby="assistant-title">
+          <header class="assistant-heading">
+            <h2 id="assistant-title">AI research</h2>
+            <span id="assistant-model" class="assistant-model">Claude Haiku 5.5</span>
+          </header>
+          <div class="assistant-tabs" role="tablist" aria-label="AI research views">
+            <button id="analysis-tab" type="button" role="tab" aria-selected="true" aria-controls="analysis-pane">Analysis</button>
+            <button id="chat-tab" type="button" role="tab" aria-selected="false" aria-controls="chat-pane" tabindex="-1">Chat</button>
           </div>
+          <p id="assistant-configuration" class="assistant-notice" role="status" hidden></p>
+          <p id="assistant-budget" class="assistant-budget" hidden></p>
 
-          <footer class="card-footer d-flex justify-content-between align-items-center">
-            <span>Market session <strong>·</strong> Sample view</span>
-            <span>USD <span class="footer-dot">●</span></span>
-          </footer>
-        </article>
-        <p class="disclaimer">Prices and charts are illustrative sample data, not live market quotes.</p>
-      </section>
-      <footer class="page-footer"><span>MARKET NOTES <span>—</span> A SIMPLE STOCK EXPLORER</span><span>BUILT FOR THE CURIOUS <span>✳</span></span></footer>
+          <section id="analysis-pane" class="assistant-pane" role="tabpanel" aria-labelledby="analysis-tab">
+            <div class="assessment-heading"><strong id="assessment-symbol">Your portfolio</strong><span id="assessment-time"></span></div>
+            <form id="investment-goal-form" class="investment-goal-form" hidden>
+              <label for="investment-goal">Investment goal</label>
+              <textarea id="investment-goal" name="investmentGoal" rows="2" maxlength="500" placeholder="e.g. Hold for three years, focus on growth"></textarea>
+              <div class="goal-actions"><span id="investment-goal-status" role="status"></span><button id="investment-goal-save" class="assistant-button" type="submit">Save goal</button></div>
+            </form>
+            <p id="assessment-status" class="assistant-status" role="status">Loading your portfolio…</p>
+            <div id="assessment-result" class="assessment-result" hidden>
+              <p id="assessment-summary" class="assessment-summary"></p>
+              <details id="assessment-details" class="assessment-details">
+                <summary>Read full assessment</summary>
+                <div id="assessment-content" class="research-copy"></div>
+              </details>
+              <div id="assessment-sources" class="research-sources" aria-label="Assessment sources"></div>
+            </div>
+            <button id="assessment-retry" class="assistant-button" type="button" hidden>Retry analysis</button>
+          </section>
+
+          <section id="chat-pane" class="assistant-pane" role="tabpanel" aria-labelledby="chat-tab" hidden>
+            <div class="chat-context-row">
+              <label for="chat-context" class="visually-hidden">Chat context</label>
+              <select id="chat-context" class="chat-context"><option value="stock">This stock</option><option value="portfolio">Portfolio</option></select>
+              <span id="chat-context-label">Select a portfolio stock</span>
+            </div>
+            <div id="chat-messages" class="chat-messages" role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions text" tabindex="0"><p class="chat-empty">Ask a question to examine your investment thesis.</p></div>
+            <p id="chat-status" class="assistant-status chat-status" role="status"></p>
+            <button id="chat-retry-send" class="assistant-button" type="button" hidden>Retry message</button>
+            <form id="chat-form" class="chat-form">
+              <label for="chat-input" class="visually-hidden">Your message</label>
+              <textarea id="chat-input" rows="2" maxlength="4000" placeholder="Question a thesis, compare holdings, discuss a plan…" required></textarea>
+              <button id="chat-send" class="assistant-button chat-send" type="submit">Send &#8599;</button>
+            </form>
+            <p class="chat-footnote">A critical view, grounded in your goals and sources.</p>
+          </section>
+        </aside>
+      </div>
+
+      <noscript><p class="noscript-note">Please enable JavaScript to load stock prices and charts.</p></noscript>
     </main>
-    <script src="script.js"></script>
+
+    <dialog id="position-dialog" class="position-dialog" aria-labelledby="position-title" aria-describedby="position-stock">
+      <form id="position-form">
+        <div class="dialog-heading">
+          <div><p class="eyebrow">PORTFOLIO</p><h2 id="position-title">Add position</h2></div>
+          <button id="position-close" class="dialog-close" type="button" aria-label="Close add position form">&#215;</button>
+        </div>
+        <p id="position-stock" class="dialog-stock"></p>
+        <p class="dialog-description">Enter the shares you own and what you paid for them.</p>
+        <div class="dialog-market-price" role="status">
+          <div><span>Latest market price</span><strong id="position-market-price">Loading…</strong></div>
+          <small id="position-market-time">Fetched automatically</small>
+        </div>
+        <div class="position-fields">
+          <label for="position-quantity"><span>Shares</span><input id="position-quantity" name="quantity" type="number" min="0.00000001" max="1000000000000" step="any" placeholder="e.g. 10.5" required><small>Fractional shares are supported.</small></label>
+          <label for="position-price"><span>Your average buy price</span><input id="position-price" name="averagePrice" type="number" min="0" max="1000000000000" step="any" placeholder="What you paid per share" required><small>Your cost per share on your broker’s statement.</small></label>
+          <label for="position-currency"><span>Purchase currency</span><input id="position-currency" name="currency" type="text" minlength="3" maxlength="3" pattern="[A-Za-z]{3}" placeholder="USD" autocomplete="off" spellcheck="false" required><small>The currency you paid in, e.g. USD, CHF or EUR.</small></label>
+        </div>
+        <p id="position-error" class="form-message" role="alert"></p>
+        <div class="dialog-actions"><button id="position-cancel" class="secondary-button" type="button">Cancel</button><button id="position-save" class="primary-button" type="submit">Save position</button></div>
+      </form>
+    </dialog>
   </body>
 </html>
