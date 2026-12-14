@@ -1,20 +1,22 @@
 :root {
   color-scheme: light;
-  --page: #f2f5f9;
+  /* Neutral greys carry the layout; colour is reserved for gains, losses and the one accent. */
+  --page: #f5f6f8;
   --surface: #fff;
-  --ink: #192b44;
-  --muted: #566579;
-  --border: #d3dce6;
-  --line: #e2e8ef;
-  --accent: #245cbd;
-  --positive: #176f50;
-  --negative: #a23e46;
-  --chart-tone: #235fa9;
-  --rail: #17253b;
-  --rail-width: 192px;
-  --page-gutter: clamp(12px, 2vw, 32px);
+  --ink: #16191d;
+  --muted: #5d6570;
+  --border: #dcdfe4;
+  --line: #e9ebee;
+  --accent: #1f58b5;
+  --positive: #137a46;
+  --negative: #b42318;
+  --chart-tone: #16191d;
+  --rail: #fff;
+  --rail-width: 184px;
+  --page-gutter: clamp(12px, 2vw, 28px);
   --ease-out: cubic-bezier(.22, 1, .36, 1);
-  --panel-shadow: 0 2px 6px rgba(25, 43, 68, .035);
+  --panel-shadow: none;
+  --radius: 6px;
 }
 
 /* Keep the workspace, navigation and data surfaces visually distinct. */
@@ -2874,5 +2876,481 @@ h1 > span {
   }
   .sale-history {
     margin-top: 8px;
+  }
+}
+
+/* ==========================================================================
+   Functional pass: flat surfaces, one radius, numbers aligned for comparison.
+   Every graphic below answers a question about the holdings; nothing is decoration.
+   ========================================================================== */
+body {
+  font-feature-settings: "tnum" 1;
+}
+.detail-panel,
+.assistant-panel,
+.overview-feedback,
+.chart-container,
+.position-facts > div,
+.investment-goal-form,
+.search-results {
+  border-radius: var(--radius);
+  box-shadow: none;
+}
+.primary-button,
+.secondary-button,
+.icon-button,
+.filter-field,
+.range-picker,
+.range-selection,
+.range-picker button {
+  border-radius: 4px;
+}
+.primary-button {
+  border-color: var(--accent);
+}
+@media (hover: hover) {
+  .secondary-button:not(:disabled):hover,
+  .icon-button:not(:disabled):hover {
+    background: #f1f3f5;
+    box-shadow: none;
+    transform: none;
+  }
+  .primary-button:not(:disabled):hover {
+    background: #194a99;
+    box-shadow: none;
+    transform: none;
+  }
+}
+.secondary-button:active,
+.icon-button:active,
+.primary-button:active,
+.range-picker button:active {
+  transform: none;
+}
+
+/* Navigation: a quiet light rail, the current view marked by a bar and weight. */
+.workspace-switch {
+  gap: 2px;
+  padding: 14px 8px;
+  border-right: 1px solid var(--border);
+  background: var(--rail);
+}
+.workspace-switch button {
+  min-height: 38px;
+  border-radius: 4px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.workspace-switch button:hover {
+  background: #f1f3f5;
+  color: var(--ink);
+}
+.workspace-switch button[aria-pressed="true"] {
+  background: #eef1f5;
+  box-shadow: inset 3px 0 var(--accent);
+  color: var(--ink);
+  font-weight: 650;
+}
+.workspace-switch svg {
+  width: 18px;
+  height: 18px;
+}
+@media (min-width: 901px) {
+  .is-authenticated .brand {
+    border-right: 1px solid var(--border);
+    background: var(--rail);
+    color: var(--ink);
+  }
+}
+.brand {
+  font-size: 16px;
+  letter-spacing: -.3px;
+}
+.brand-mark {
+  width: 26px;
+  height: 26px;
+  padding: 6px 5px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--ink);
+}
+.brand-mark i {
+  width: 3px;
+  background: #fff;
+}
+.brand-mark i:nth-child(1) { height: 5px; }
+.brand-mark i:nth-child(2) { height: 9px; }
+.brand-mark i:nth-child(3) { height: 13px; }
+
+/* Headings: smaller and plainer, so the figures are what stands out. */
+.overview-heading h2,
+.market-page-title,
+.assistant-heading h2 {
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -.2px;
+}
+.market-page-title {
+  margin-bottom: 8px;
+}
+
+/* Changes read as signed, coloured numbers, not as pills. */
+.change,
+.change.negative,
+.change.neutral {
+  margin-bottom: 2px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 15px;
+  font-weight: 650;
+}
+.quote-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 28px;
+  margin: 10px 0 12px;
+}
+.quote-row {
+  margin-right: 6px;
+}
+.price {
+  font-size: 30px;
+  font-weight: 600;
+  letter-spacing: -.6px;
+}
+.stock-symbol {
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0;
+}
+.data-status,
+.data-status.is-stale {
+  font-size: 12px;
+}
+.is-up { color: var(--positive); }
+.is-down { color: var(--negative); }
+.is-flat { color: var(--muted); }
+
+/* Chart: the price line in ink, no gradient fill; the only extra line is the holder's buy price. */
+.chart-container {
+  border-color: var(--line);
+}
+.chart-area {
+  display: none;
+}
+.chart-line {
+  stroke-width: 1.75;
+}
+.grid-lines {
+  stroke: #eceef1;
+}
+.cost-line {
+  stroke: var(--accent);
+  stroke-width: 1;
+  stroke-dasharray: 5 4;
+  vector-effect: non-scaling-stroke;
+}
+.cost-label {
+  position: absolute;
+  left: 0;
+  z-index: 2;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, .92);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  transform: translateY(calc(-100% - 2px));
+  pointer-events: none;
+}
+.cost-label.is-below {
+  transform: translateY(3px);
+}
+.cost-label.is-edge {
+  color: var(--muted);
+  font-weight: 500;
+}
+.chart-tooltip {
+  border-color: var(--border);
+  border-radius: 4px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .08);
+}
+.loading-indicator {
+  border-color: #e3e6ea;
+  border-top-color: var(--muted);
+}
+
+/* Position facts: one row of plain figures instead of a grid of tinted cards. */
+.position-facts {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.position-facts > div {
+  border: 0;
+  border-right: 1px solid var(--line);
+  border-radius: 0;
+  background: none;
+}
+.position-facts > div:last-child {
+  border-right: 0;
+}
+.position-facts dd {
+  font-size: 20px;
+}
+
+/* Home: totals first, then a table that compares every holding. */
+.overview-panel {
+  gap: 16px;
+  overflow-y: auto;
+}
+.overview-heading .add-stock {
+  min-height: 36px;
+}
+.holdings {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.holdings-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.holdings-kpis {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 40px;
+  margin: 0;
+}
+.holdings-kpis dt {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.holdings-kpis dd {
+  margin: 2px 0 0;
+  color: var(--ink);
+  font-size: 24px;
+  font-weight: 650;
+  letter-spacing: -.4px;
+}
+.holdings-kpis .is-up dd { color: var(--positive); }
+.holdings-kpis .is-down dd { color: var(--negative); }
+.holdings-kpis dd small {
+  margin-left: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.holdings-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.holdings-table {
+  width: 100%;
+  min-width: 760px;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.holdings-table th {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  background: #fafbfc;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+.holdings-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+.holdings-table .num {
+  text-align: right;
+  white-space: nowrap;
+}
+.holding-row {
+  cursor: pointer;
+}
+.holding-row:hover {
+  background: #f7f8fa;
+}
+.holding-name {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  max-width: 260px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  text-align: left;
+}
+.holding-name strong {
+  font-weight: 650;
+}
+.holding-name span {
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.holding-name:hover strong {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.holding-shares {
+  display: block;
+  margin-top: 1px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 1.35;
+}
+.stack .main {
+  font-weight: 600;
+}
+.stack .sub {
+  font-size: 11px;
+  opacity: .85;
+}
+.holdings-table td:not(.is-up):not(.is-down) .stack .sub {
+  color: var(--muted);
+}
+.trend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.trend .num {
+  min-width: 48px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.spark {
+  width: 80px;
+  height: 24px;
+  flex: none;
+  overflow: visible;
+}
+.spark polyline {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+.col-weight {
+  width: 150px;
+}
+.weight {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.weight-bar {
+  flex: 1;
+  height: 6px;
+  border-radius: 1px;
+  background: #eef0f3;
+}
+.weight-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 1px;
+  background: #6b7480;
+}
+.weight .num {
+  min-width: 34px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.holding-total td {
+  border-bottom: 1px solid var(--border);
+  background: #fafbfc;
+  font-weight: 650;
+}
+.holding-total .col-name {
+  font-size: 12px;
+}
+.holdings-table tbody:last-child .holding-total td {
+  border-bottom: 0;
+}
+.holding-missing {
+  color: var(--muted);
+  font-size: 12px;
+}
+.holdings-note:empty {
+  display: none;
+}
+.holdings-note {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* The AI review sits below the figures as a supporting note. */
+.overview-feedback {
+  flex: none;
+  overflow: visible;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+}
+.overview-feedback h3 {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.overview-summary {
+  margin: 4px 0 2px;
+  font-size: 17px;
+  letter-spacing: 0;
+}
+.overview-summary .verdict-badge {
+  font-size: 15px;
+}
+.overview-basis,
+.overview-status {
+  font-size: 13px;
+}
+.chart-content {
+  --chart-tone: var(--ink);
+}
+.position-facts dd.is-up { color: var(--positive); }
+.position-facts dd.is-down { color: var(--negative); }
+@media (max-width: 720px) {
+  .holdings-kpis { gap: 6px 24px; }
+  .holdings-kpis dd { font-size: 19px; }
+}
+.holdings,
+.holdings-scroll {
+  min-width: 0;
+}
+/* On a phone keep the columns that answer "how am I doing": today, value, gain. */
+@media (max-width: 720px) {
+  .holdings-table {
+    min-width: 0;
+  }
+  .holdings-table :is(.col-trend, .col-weight),
+  .holdings-table tr > :nth-child(2),
+  .holding-name span {
+    display: none;
+  }
+  .holdings-table th,
+  .holdings-table td {
+    padding: 8px;
   }
 }

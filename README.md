@@ -33,6 +33,12 @@ On this project's current Windows machine, Python is installed but its launcher 
 
 Opening `index.html` directly or using only a static HTML preview will display the layout, but cannot load the Python API.
 
+## Host on your own server
+
+On an always-on server, set `ASSET_TRACKER_PUBLIC_ORIGIN` to the website's actual HTTPS origin and `ASSET_TRACKER_DATA_DIR` to an absolute, persistent directory for its accounts and portfolios. Run `python server.py --hosted` under the server's service manager. Its HTTPS reverse proxy should forward requests to `127.0.0.1:8000` on that machine and preserve the original Host header. Use `--port` to change the internal port. The public URL becomes shareable once DNS and the proxy are configured.
+
+Visitors register directly with Asset Tracker. The hosted installation starts with its own accounts and portfolios. To enable paid Claude research, the server operator can set `ANTHROPIC_API_KEY` in the service environment. The browser key settings are available only on local installations.
+
 ## Local accounts
 
 Create an account on the first visit, using a username and password. Usernames contain 3–32 letters, numbers or underscores; passwords contain 8–128 characters. The **first account keeps your existing local portfolio, goals and AI conversations**. Additional accounts start with an empty portfolio. Sign out from the header to switch accounts.

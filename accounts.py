@@ -33,8 +33,9 @@ def token_digest(token):
 
 
 class AccountStore:
-    def __init__(self, legacy_database, clock=time.time):
+    def __init__(self, legacy_database, clock=time.time, *, import_legacy=True):
         self.legacy_database = Path(legacy_database).resolve()
+        self.import_legacy = import_legacy
         self.database = self.legacy_database.parent / "accounts.sqlite3"
         self.users_directory = self.legacy_database.parent / "users"
         self.clock = clock
@@ -140,7 +141,7 @@ class AccountStore:
                 if connection.execute("SELECT 1 FROM users WHERE username_key = ?", (username.lower(),)).fetchone():
                     raise AccountError("That username is already taken.", 409)
                 first_account = connection.execute("SELECT 1 FROM users LIMIT 1").fetchone() is None
-                imported = first_account and self.legacy_database.is_file()
+                imported = self.import_legacy and first_account and self.legacy_database.is_file()
                 # Only a file created exclusively by this registration may be cleaned up.
                 with destination.open("xb"):
                     pass

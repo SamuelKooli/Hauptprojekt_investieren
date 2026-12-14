@@ -215,8 +215,9 @@ def safe_provider_error(error):
 
 
 class ClaudeProvider:
-    def __init__(self, api_key=None, model=None, purpose="chat", budget=None):
+    def __init__(self, api_key=None, model=None, purpose="chat", budget=None, *, hosted=False):
         self.api_key = (os.environ.get("ANTHROPIC_API_KEY", "") if api_key is None else api_key).strip()
+        self.hosted = hosted
         if purpose not in {"analysis", "chat"}:
             raise ValueError("Choose the analysis or chat provider.")
         default = DEFAULT_ANALYSIS_MODEL if purpose == "analysis" else DEFAULT_CHAT_MODEL
@@ -241,8 +242,9 @@ class ClaudeProvider:
 
     def status(self):
         if not self.api_key:
-            return {"configured": False, "model": self.model, "message":
-                    "The local owner can add a Claude API key under Research. The server also accepts ANTHROPIC_API_KEY at startup."}
+            message = ("AI research is unavailable on this installation." if self.hosted else
+                       "The local owner can add a Claude API key under Research. The server also accepts ANTHROPIC_API_KEY at startup.")
+            return {"configured": False, "model": self.model, "message": message}
         try:
             self._sdk()
         except ProviderError as error:

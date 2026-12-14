@@ -35,6 +35,7 @@ function applyPositions(positions, preferredSymbol) {
   byId("empty-portfolio").hidden = stocks.length > 0;
   byId("market-data").hidden = byId("quote-footer").hidden = !stocks.length;
   assistant.updatePositions(positions, stocks[selectedIndex]?.symbol || "");
+  holdings.update(positions);
   if (!stocks.length) {
     // Discard a delayed refresh if the last holding was sold or removed.
     requestNumber++;
@@ -237,6 +238,10 @@ function clearQuote() {
   byId("change").textContent = "—";
   byId("change").className = "change neutral";
   byId("quote-time").textContent = "";
+  setChange(byId("range-change"), NaN);
+  byId("cost-compare-wrap").hidden = true;
+  byId("cost-line").setAttribute("visibility", "hidden");
+  byId("cost-label").hidden = true;
   byId("chart-content").hidden = true;
 }
 
@@ -283,6 +288,47 @@ function renderPositionSummary(symbol, quote = currentChart?.data) {
   byId("holding-cost-label").textContent = "Invested (" + position.currency + ")";
   byId("holding-price").textContent = formatMoney(position.averagePrice, position.currency);
   byId("holding-cost").textContent = formatMoney(position.costBasis, position.currency);
+  // A gain is only meaningful when both amounts share one currency; nothing is converted.
+  const gain = byId("holding-gain");
+  gain.className = "";
+  if (value !== null && quote.currency === position.currency) {
+    const amount = Number(value) - Number(position.costBasis);
+    const ratio = Number(position.costBasis) ? amount / Number(position.costBasis) : null;
+    gain.textContent = formatSigned(amount, position.currency) + (ratio === null ? "" : " (" + formatPercent(ratio) + ")");
+    gain.className = amount > 0 ? "is-up" : amount < 0 ? "is-down" : "";
+    byId("holding-gain-label").textContent = "Gain / loss (" + position.currency + ")";
+  } else {
+    gain.textContent = "—";
+    byId("holding-gain-label").textContent = value !== null ? "Gain / loss (bought in " + position.currency + ")" : "Gain / loss";
+  }
+}
+
+function formatSigned(value, currency) {
+  return new Intl.NumberFormat("en-US", { style: "currency", currency, signDisplay: "exceptZero",
+    minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
+}
+
+function formatPercent(ratio) {
+  return new Intl.NumberFormat("en-US", { style: "percent", minimumFractionDigits: 1,
+    maximumFractionDigits: 1, signDisplay: "exceptZero" }).format(ratio);
+}
+
+function setChange(element, ratio) {
+  element.className = "change" + (!Number.isFinite(ratio) || ratio === 0 ? " neutral" : ratio < 0 ? " negative" : "");
+  element.textContent = Number.isFinite(ratio) ? formatPercent(ratio) : "—";
+}
+
+const RANGE_LABELS = { "1d": "since the first trade shown today", "1mo": "over 1 month", "6mo": "over 6 months", "1y": "over 1 year" };
+
+// The two comparisons a holder actually asks: how did the shown period go, and am I above my buy price?
+function renderComparisons(data) {
+  const first = data.points?.[0]?.close;
+  setChange(byId("range-change"), first ? data.price / first - 1 : NaN);
+  byId("range-change-label").textContent = RANGE_LABELS[data.range] || "over the shown period";
+  const position = portfolio.getPosition(data.symbol);
+  const comparable = position && position.currency === data.currency && Number(position.averagePrice) > 0;
+  byId("cost-compare-wrap").hidden = !comparable;
+  if (comparable) setChange(byId("cost-compare"), data.price / Number(position.averagePrice) - 1);
 }
 
 function renderQuote(data, animate) {
@@ -301,6 +347,7 @@ function renderQuote(data, animate) {
     change.textContent = "Change unavailable";
     change.classList.add("neutral");
   }
+  renderComparisons(data);
   byId("quote-time").textContent = formatDate(data.marketTime, data.timezone, {
     day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZoneName: "short"
   }) + " · May be delayed";
@@ -370,7 +417,15 @@ function priceTickFormatter(scale) {
 function renderChart(data, animate = true) {
   const points = data.points;
   const prices = points.map((point) => point.close);
-  const scale = priceScale(prices, data.currency);
+  // Draw the holder's average cost as a reference. Pull it into the scale when it is
+  // close to the visible prices; otherwise point to it at the edge instead of
+  // flattening the price line.
+  const position = portfolio.getPosition(data.symbol);
+  const cost = position && position.currency === data.currency ? Number(position.averagePrice) : NaN;
+  const low = Math.min(...prices), high = Math.max(...prices);
+  const reach = Math.max(high - low, high * .02) * .6;
+  const costInScale = Number.isFinite(cost) && cost > 0 && cost >= low - reach && cost <= high + reach;
+  const scale = priceScale(costInScale ? [...prices, cost] : prices, data.currency);
   const firstTime = points[0].time;
   const lastTime = points[points.length - 1].time;
   const coordinates = points.map((point) => ({
@@ -382,7 +437,36 @@ function renderChart(data, animate = true) {
     formatMoney(prices[prices.length - 1], data.currency) + ".";
   currentChart = { data, coordinates };
   renderAxes(data, scale);
+  renderCostLine(cost, costInScale, scale, data.currency);
   motion.chart(coordinates, { animate });
+}
+
+function renderCostLine(cost, inScale, scale, currency) {
+  const line = byId("cost-line");
+  const label = byId("cost-label");
+  if (!Number.isFinite(cost) || cost <= 0) {
+    line.setAttribute("visibility", "hidden");
+    label.hidden = true;
+    return;
+  }
+  const text = "Your avg cost " + formatMoney(cost, currency);
+  label.hidden = false;
+  label.classList.toggle("is-edge", !inScale);
+  if (inScale) {
+    const top = (scale.top - cost) / (scale.top - scale.bottom);
+    line.setAttribute("y1", top * 300);
+    line.setAttribute("y2", top * 300);
+    line.setAttribute("visibility", "visible");
+    label.style.top = (top * 100) + "%";
+    label.classList.toggle("is-below", top < .12);
+    label.textContent = text;
+  } else {
+    line.setAttribute("visibility", "hidden");
+    const below = cost < scale.bottom;
+    label.style.top = below ? "100%" : "0%";
+    label.classList.toggle("is-below", !below);
+    label.textContent = (below ? "↓ " : "↑ ") + text + (below ? " (below chart)" : " (above chart)");
+  }
 }
 
 function renderAxes(data, scale) {
@@ -561,7 +645,10 @@ byId("find-first-stock").addEventListener("click", openStockSearch);
 byId("next").addEventListener("click", () => navigateStock(1));
 byId("stock-select").addEventListener("change", (event) => selectSymbol(event.target.value));
 byId("research-stock")?.addEventListener("change", (event) => selectSymbol(event.target.value));
-byId("refresh").addEventListener("click", () => loadMarketData());
+byId("refresh").addEventListener("click", () => {
+  loadMarketData();
+  if (document.querySelector(".workspace").dataset.view === "overview") holdings.refresh();
+});
 function selectRange(range) {
   if (!stocks.length || selectedRange === range) return;
   selectedRange = range;
@@ -597,6 +684,7 @@ window.setInterval(() => {
   if (!accountUI.isAuthenticated() || document.hidden || location.protocol === "file:") return;
   assistant.refreshForNewDay();
   if (!pendingRequest) loadMarketData({ background: true });
+  if (document.querySelector(".workspace").dataset.view === "overview") holdings.refresh();
 }, 60000);
 
 const indicatorObserver = new ResizeObserver(updateIndicators);
@@ -617,6 +705,7 @@ const plotObserver = new ResizeObserver(([entry]) => {
 plotObserver.observe(byId("plot"));
 motion.enterPage();
 accountUI.init(() => {
+  holdings.init({ select: (symbol) => selectSymbol(symbol, { view: "chart" }) });
   assistant.init();
   sales.init();
   portfolio.init({ onChange: applyPositions, onSelect: selectSymbol, onLoadError: assistant.setPortfolioError });

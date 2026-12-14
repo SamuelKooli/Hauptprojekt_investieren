@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import CookieError, SimpleCookie
 import json
 import math
+import os
 from pathlib import Path
 import re
 import socket
@@ -44,6 +45,7 @@ STATIC_FILES = {
     "/assistant.js": ("assistant.js", "text/javascript"),
     "/accounts.js": ("accounts.js", "text/javascript"),
     "/sales.js": ("sales.js", "text/javascript"),
+    "/holdings.js": ("holdings.js", "text/javascript"),
 }
 # A fixed set of locks coalesces requests without growing for every new symbol.
 FETCH_LOCKS = [threading.Lock() for _ in range(32)]
@@ -366,6 +368,7 @@ def get_chart(symbol, period, database=DATABASE, require_identity=False):
 
 
 class AssetTrackerServer(ThreadingHTTPServer):
+    public_origin = None
     # Windows otherwise allows two HTTP servers to bind the same port.
     allow_reuse_address = False
 
@@ -435,10 +438,17 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
     def account_store(self):
         with ACCOUNT_STORE_LOCK:
             if not hasattr(self.server, "account_store"):
-                self.server.account_store = AccountStore(getattr(self.server, "database", DATABASE))
+                self.server.account_store = AccountStore(getattr(self.server, "database", DATABASE),
+                                                        import_legacy=not self.public_origin)
         return self.server.account_store
 
+    @property
+    def public_origin(self):
+        return getattr(self.server, "public_origin", None)
+
     def session_cookie_name(self):
+        if self.public_origin:
+            return "__Host-asset_tracker_session"
         return f"asset_tracker_session_{self.server.server_port}"
 
     def session_token(self):
@@ -463,7 +473,7 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
 
     def require_login(self):
         try:
-            self.check_local_request()
+            self.check_request_origin()
             self.private_database()
             return True
         except (AccountError, PortfolioError) as error:
@@ -480,16 +490,19 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
         item["httponly"] = True
         item["samesite"] = "Strict"
         item["max-age"] = max_age
+        if self.public_origin:
+            item["secure"] = True
         return item.OutputString()
 
     def serve_auth(self, method, request):
         try:
-            self.check_local_request()
+            self.check_request_origin()
             if request.query:
                 raise AccountError("Authentication endpoints take no query parameters.")
             store = self.account_store()
             if method == "GET" and request.path == "/api/auth/session":
-                self.send_json(200, {"user": self.current_user(), "needsSetup": store.needs_setup()})
+                self.send_json(200, {"user": self.current_user(),
+                                     "needsSetup": not self.public_origin and store.needs_setup()})
                 return
             payload = self.read_json(limit=8192)
             if request.path == "/api/auth/logout":
@@ -604,7 +617,7 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
             return
         if request.path == "/api/sales":
             try:
-                self.check_local_request()
+                self.check_request_origin()
                 if request.query:
                     raise PortfolioError("Send sale details in the JSON body.")
                 result = record_sale(self.read_json(limit=8192), self.private_database())
@@ -653,17 +666,19 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
 
     def serve_claude_settings(self, method, request):
         try:
-            self.check_local_request()
+            self.check_request_origin()
             user = self.current_user()
             if user is None:
                 raise AccountError("Please log in to manage Claude settings.", 401)
             if request.query:
                 raise PortfolioError("Claude settings take no query parameters.")
-            can_manage = self.account_store().is_owner(user["id"])
+            can_manage = not self.public_origin and self.account_store().is_owner(user["id"])
             if method == "GET":
                 self.send_json(200, {"canManage": can_manage})
                 return
             if not can_manage:
+                if self.public_origin:
+                    raise AccountError("Claude keys for this site are managed by its host.", 403)
                 raise AccountError("Only the first account can update this installation's Claude key.", 403)
             payload = self.read_json(limit=8192)
             if set(payload) != {"apiKey"} or not isinstance(payload["apiKey"], str):
@@ -718,9 +733,9 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
                     self.server.ai_gate = threading.BoundedSemaphore(2)
                 budget = self.server.shared_ai_budget
                 analysis = getattr(self.server, "analysis_provider", None) or ClaudeProvider(
-                    api_key=settings.api_key, purpose="analysis", budget=budget)
+                    api_key=settings.api_key, purpose="analysis", budget=budget, hosted=bool(self.public_origin))
                 chat = getattr(self.server, "chat_provider", None) or ClaudeProvider(
-                    api_key=settings.api_key, purpose="chat", budget=budget)
+                    api_key=settings.api_key, purpose="chat", budget=budget, hosted=bool(self.public_origin))
                 get_market = getattr(self.server, "ai_chart_provider", None) or (
                     lambda symbol, period: get_chart(symbol, period, database=cache_database))
                 self.server.ai_services[user["id"]] = AIService(
@@ -728,14 +743,28 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
                     chat_provider=chat, budget=budget, provider_gate=self.server.ai_gate)
         return self.server.ai_services[user["id"]]
 
-    def check_local_request(self):
-        """Keep paid local endpoints unavailable to unrelated websites."""
-        port = self.server.server_port
-        hosts = {f"localhost:{port}", f"127.0.0.1:{port}"}
-        if self.headers.get("Host", "").lower() not in hosts:
-            raise PortfolioError("Use this service through its localhost address.", status=403)
-        origin = self.headers.get("Origin")
-        if origin is not None and origin not in {f"http://{host}" for host in hosts}:
+    def check_request_origin(self):
+        """Validate browser API requests against the operator's configured address."""
+        public = self.public_origin
+        if public:
+            hosts = {urlsplit(public).netloc}
+            origins = {public}
+        else:
+            port = self.server.server_port
+            hosts = {f"localhost:{port}", f"127.0.0.1:{port}"}
+            origins = {f"http://{host}" for host in hosts}
+        host_headers = self.headers.get_all("Host", [])
+        if len(host_headers) != 1 or host_headers[0].lower() not in hosts:
+            message = "Use this site's configured address." if public else "Use this service through its localhost address."
+            raise PortfolioError(message, status=403)
+        # A browser sends Origin on same-origin writes. Proxies must preserve the
+        # original Host; arbitrary forwarded headers cannot authorize an origin.
+        origin_headers = self.headers.get_all("Origin", [])
+        if origin_headers:
+            if len(origin_headers) == 1 and origin_headers[0] in origins:
+                return
+            raise PortfolioError("This request must come from Asset Tracker.", status=403)
+        if public and self.command in {"POST", "PUT", "DELETE"}:
             raise PortfolioError("This request must come from Asset Tracker.", status=403)
 
     def read_json(self, limit=32768):
@@ -758,7 +787,7 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
 
     def serve_ai(self, method, request):
         try:
-            self.check_local_request()
+            self.check_request_origin()
             parameters = parse_qs(request.query, keep_blank_values=True)
             if any(len(values) != 1 for values in parameters.values()):
                 raise PortfolioError("Use each query parameter only once.")
@@ -799,7 +828,7 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "Page not found."})
             return
         try:
-            self.check_local_request()
+            self.check_request_origin()
             if request.query:
                 raise PortfolioError("The goal endpoint takes no query parameters.")
             payload = self.read_json(limit=8192)
@@ -827,7 +856,7 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
 
     def serve_position_change(self, method, request, symbol):
         try:
-            self.check_local_request()
+            self.check_request_origin()
             if request.query:
                 raise PortfolioError("Send the position revision and correction in the JSON body.")
             payload = self.read_json(limit=8192)
@@ -851,21 +880,71 @@ def tracker_is_running(port):
         return False
 
 
+def hosted_settings():
+    """Use one public HTTPS address behind the server's reverse proxy."""
+    origin = os.environ.get("ASSET_TRACKER_PUBLIC_ORIGIN")
+    if not origin:
+        raise ValueError("Set ASSET_TRACKER_PUBLIC_ORIGIN to the site's public HTTPS address.")
+    parts = urlsplit(origin)
+    hostname = parts.hostname or ""
+    dns_label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if (parts.scheme != "https" or "." not in hostname or len(hostname) > 253
+            or not all(re.fullmatch(dns_label, label) for label in hostname.split("."))
+            or any(character in origin for character in "@?#\\") or any(character.isspace() for character in origin)
+            or parts.path not in ("", "/") or parts.netloc.endswith(":")):
+        raise ValueError("Set ASSET_TRACKER_PUBLIC_ORIGIN to an HTTPS origin such as https://tracker.example.com.")
+    port = parts.port
+    if port == 0:
+        raise ValueError("The public HTTPS port must be between 1 and 65535.")
+    origin = "https://" + hostname + (f":{port}" if port and port != 443 else "")
+
+    volume = os.environ.get("ASSET_TRACKER_DATA_DIR")
+    if not volume or not Path(volume).is_absolute():
+        raise ValueError("Set ASSET_TRACKER_DATA_DIR to an absolute directory for hosted account data.")
+    directory = Path(volume).resolve()
+    if directory == ROOT or directory.is_relative_to(DATABASE.parent.resolve()):
+        raise ValueError("Use a separate data directory for the hosted site.")
+    directory.mkdir(parents=True, exist_ok=True)
+    return origin, directory / "market_cache.sqlite3"
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Run Asset Tracker locally.")
-    parser.add_argument("--port", type=int, default=8000)
+    parser = argparse.ArgumentParser(description="Run Asset Tracker.")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--hosted", action="store_true", help="Serve a separate installation behind an HTTPS proxy.")
     parser.add_argument("--open", action="store_true", dest="open_browser",
                         help="Open the page in your default browser; reuse a running Asset Tracker.")
     arguments = parser.parse_args()
-    url = f"http://localhost:{arguments.port}"
-    if arguments.open_browser and tracker_is_running(arguments.port):
+    if arguments.hosted and arguments.open_browser:
+        parser.error("--open is for the local server.")
+    port = arguments.port
+    public_origin = None
+    database = DATABASE
+    try:
+        if arguments.hosted:
+            public_origin, database = hosted_settings()
+            if port is None:
+                port = int(os.environ.get("PORT", "8000"))
+        if port is None:
+            port = 8000
+        if not 0 <= port <= 65535 or (arguments.hosted and port == 0):
+            raise ValueError("Choose a valid listening port.")
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"Unable to start Asset Tracker: {error}\n")
+    url = public_origin or f"http://localhost:{port}"
+    if arguments.open_browser and tracker_is_running(port):
         print(f"Asset Tracker is already running at {url}", flush=True)
         webbrowser.open(url)
         return
     try:
-        server = AssetTrackerServer(("127.0.0.1", arguments.port), AssetTrackerHandler)
+        # A reverse proxy on the same machine handles public HTTPS.
+        server = AssetTrackerServer(("127.0.0.1", port), AssetTrackerHandler)
+        server.database = database
+        server.public_origin = public_origin
     except (OSError, OverflowError) as error:
         parser.exit(1, f"Unable to start Asset Tracker: {error}\n")
+    if port == 0:
+        url = f"http://localhost:{server.server_port}"
     print(f"Asset Tracker is running at {url}", flush=True)
     print("Press Ctrl+C to stop.", flush=True)
     try:

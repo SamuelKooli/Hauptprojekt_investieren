@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#17253b">
+    <meta name="theme-color" content="#ffffff">
     <meta name="description" content="Asset Tracker — a focused view of stock prices and market performance.">
     <title>Asset Tracker — Portfolio</title>
     <!-- Bootstrap supplies layout utilities; styles.css defines our visual design. -->
@@ -15,6 +15,7 @@
     <script src="assistant.js" defer></script>
     <script src="accounts.js" defer></script>
     <script src="sales.js" defer></script>
+    <script src="holdings.js" defer></script>
     <script src="script.js" defer></script>
   </head>
   <body>
@@ -106,8 +107,27 @@
               <div><h2 id="overview-title">Portfolio overview</h2><p id="overview-date" class="overview-date"></p></div>
               <button id="overview-add-stock" class="primary-button add-stock" type="button"><span aria-hidden="true">+</span> Add stock</button>
             </div>
+            <section id="holdings" class="holdings" aria-labelledby="holdings-title" hidden>
+              <h3 id="holdings-title" class="visually-hidden">Holdings</h3>
+              <div id="holdings-summary" class="holdings-summary"></div>
+              <div class="holdings-scroll">
+                <table id="holdings-table" class="holdings-table">
+                  <caption class="visually-hidden">Holdings with latest price, change, market value, gain since purchase and portfolio weight</caption>
+                  <thead><tr>
+                    <th scope="col" class="col-name">Holding</th>
+                    <th scope="col" class="num">Price</th>
+                    <th scope="col" class="num">Today</th>
+                    <th scope="col" class="col-trend">Last month</th>
+                    <th scope="col" class="num">Value</th>
+                    <th scope="col" class="num" title="Market value minus what you paid. Only shown when purchase and quote currency match.">Gain / loss</th>
+                    <th scope="col" class="col-weight" id="holdings-weight-head">Weight</th>
+                  </tr></thead>
+                </table>
+              </div>
+              <p id="holdings-note" class="holdings-note" role="status"></p>
+            </section>
             <section class="overview-feedback" aria-labelledby="overview-feedback-title">
-              <h3 id="overview-feedback-title">Daily feedback</h3>
+              <h3 id="overview-feedback-title">AI review</h3>
               <p id="overview-summary" class="overview-summary">Loading portfolio…</p>
               <p id="overview-basis" class="overview-basis"></p>
               <p id="overview-status" class="overview-status" role="status"></p>
@@ -157,6 +177,8 @@
                   <div class="price-stack"><div id="price" class="price">—</div></div>
                 </div>
                 <div class="quote-change"><p id="change" class="change">—</p><p class="field-label">vs. previous close</p></div>
+                <div class="quote-change range-change-wrap"><p id="range-change" class="change neutral">—</p><p id="range-change-label" class="field-label">over the shown period</p></div>
+                <div id="cost-compare-wrap" class="quote-change" hidden><p id="cost-compare" class="change neutral">—</p><p class="field-label">vs. your average cost</p></div>
               </div>
 
               <div id="chart-container" class="chart-container">
@@ -172,6 +194,7 @@
                           </linearGradient>
                         </defs>
                         <g class="grid-lines"><path id="chart-grid-path"/></g>
+                        <line id="cost-line" class="cost-line" x1="0" x2="900" y1="0" y2="0" visibility="hidden"/>
                         <g id="chart-stage">
                           <path id="chart-area" class="chart-area" d=""/>
                           <path id="chart-line" class="chart-line" d=""/>
@@ -179,6 +202,7 @@
                         </g>
                         <g id="chart-cursor" class="chart-cursor" visibility="hidden"><line id="cursor-line" y1="0" y2="300"/><ellipse id="cursor-dot" rx="4" ry="4"/></g>
                       </svg>
+                      <div id="cost-label" class="cost-label" hidden></div>
                       <div id="chart-tooltip" class="chart-tooltip" hidden><span id="tooltip-date"></span><strong id="tooltip-price"></strong></div>
                     </div>
                     <div id="price-axis" class="price-axis" aria-hidden="true"></div>
@@ -202,6 +226,7 @@
                   <div><dt id="holding-value-label">Market value</dt><dd id="holding-value">—</dd></div>
                   <div><dt id="holding-price-label">Average cost</dt><dd id="holding-price"></dd></div>
                   <div><dt id="holding-cost-label">Invested</dt><dd id="holding-cost"></dd></div>
+                  <div><dt id="holding-gain-label">Gain / loss</dt><dd id="holding-gain">—</dd></div>
                 </dl>
               </section>
             </div>
