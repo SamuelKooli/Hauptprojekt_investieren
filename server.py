@@ -1,6 +1,9 @@
 """Serve Asset Tracker and cache Yahoo Finance responses in SQLite."""
 
 import argparse
+import hashlib
+import hmac
+import secrets
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -33,6 +36,25 @@ from search_matching import matched_word, search_rank, search_text, swap_queries
 
 ROOT = Path(__file__).resolve().parent
 DATABASE = ROOT / "data" / "market_cache.sqlite3"
+
+
+def code_fingerprint():
+    """Identify the Python code this process loaded. Pages are read per request,
+    but routes and the static file list only change when the server restarts."""
+    digest = hashlib.sha256()
+    for path in sorted(ROOT.glob("*.py")):
+        digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
+    return digest.hexdigest()[:16]
+
+
+CODE_BUILD = code_fingerprint()
+SHUTDOWN_HEADER = "X-Asset-Tracker-Shutdown"
+
+
+def shutdown_token_path(port):
+    # The token stays in the private data folder: a web page cannot read it,
+    # so only a local program started by the user can stop the server.
+    return DATABASE.parent / f".server-{port}.token"
 INTERVALS = {"1d": "5m", "1mo": "1d", "6mo": "1d", "1y": "1d"}
 STATIC_FILES = {
     "/": ("index.html", "text/html"),
@@ -535,7 +557,7 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
         if request.path.startswith("/api/") and request.path != "/api/health" and not self.require_login():
             return
         if request.path == "/api/health":
-            self.send_json(200, {"app": "asset-tracker"})
+            self.send_json(200, {"app": "asset-tracker", "build": getattr(self.server, "build", CODE_BUILD)})
         elif request.path == "/api/chart":
             self.serve_chart(request.query)
         elif request.path == "/api/search":
@@ -603,8 +625,21 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
         except MarketDataError as error:
             self.send_json(502, {"error": str(error)})
 
+    def serve_shutdown(self):
+        token = getattr(self.server, "shutdown_token", None)
+        supplied = self.headers.get(SHUTDOWN_HEADER, "")
+        if self.public_origin or not token or not hmac.compare_digest(supplied.encode(), token.encode()):
+            self.send_json(404, {"error": "Page not found."})
+            return
+        self.send_json(200, {"stopping": True})
+        # shutdown() waits for serve_forever, so it must run outside this request thread.
+        threading.Thread(target=self.server.shutdown, daemon=True).start()
+
     def do_POST(self):
         request = urlsplit(self.path)
+        if request.path == "/api/shutdown":
+            self.serve_shutdown()
+            return
         if request.path in {"/api/auth/register", "/api/auth/login", "/api/auth/logout"}:
             self.serve_auth("POST", request)
             return
@@ -872,13 +907,40 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
             self.send_json(500, {"error": "The position could not be changed. Reload your portfolio and try again."})
 
 
-def tracker_is_running(port):
-    """Recognize our server before reusing a port that could belong to another app."""
+def running_tracker(port):
+    """Return the health reply of an Asset Tracker on this port, or None for anything else."""
     try:
         with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1) as response:
-            return json.load(response).get("app") == "asset-tracker"
+            reply = json.load(response)
+            return reply if reply.get("app") == "asset-tracker" else None
     except (OSError, ValueError, AttributeError):
+        return None
+
+
+def tracker_is_running(port):
+    """Recognize our server before reusing a port that could belong to another app."""
+    return running_tracker(port) is not None
+
+
+def stop_outdated_tracker(port):
+    """Ask an older local server to stop, using the token only it and this user can read."""
+    try:
+        token = shutdown_token_path(port).read_text(encoding="utf-8").strip()
+    except OSError:
         return False
+    request = Request(f"http://127.0.0.1:{port}/api/shutdown", data=b"", method="POST",
+                      headers={SHUTDOWN_HEADER: token})
+    try:
+        with urlopen(request, timeout=3):
+            pass
+    except (OSError, ValueError):
+        return False
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if not tracker_is_running(port):
+            return True
+        time.sleep(.2)
+    return False
 
 
 def hosted_settings():
@@ -915,9 +977,15 @@ def main():
     parser.add_argument("--hosted", action="store_true", help="Serve a separate installation behind an HTTPS proxy.")
     parser.add_argument("--open", action="store_true", dest="open_browser",
                         help="Open the page in your default browser; reuse a running Asset Tracker.")
+    parser.add_argument("--no-browser", action="store_true",
+                        help="With --open: reuse or replace a running server, but leave the browser alone "
+                             "(used by the assettracker:// start button, whose page switches over by itself).")
     arguments = parser.parse_args()
     if arguments.hosted and arguments.open_browser:
         parser.error("--open is for the local server.")
+    if arguments.no_browser and not arguments.open_browser:
+        parser.error("--no-browser is used together with --open.")
+    show_page = arguments.open_browser and not arguments.no_browser
     port = arguments.port
     public_origin = None
     database = DATABASE
@@ -933,10 +1001,18 @@ def main():
     except (OSError, ValueError) as error:
         parser.exit(1, f"Unable to start Asset Tracker: {error}\n")
     url = public_origin or f"http://localhost:{port}"
-    if arguments.open_browser and tracker_is_running(port):
+    running = running_tracker(port) if arguments.open_browser else None
+    if running and running.get("build") == CODE_BUILD:
         print(f"Asset Tracker is already running at {url}", flush=True)
-        webbrowser.open(url)
+        if show_page:
+            webbrowser.open(url)
         return
+    if running:
+        # The running server loaded older code. Replace it so new files and routes work.
+        print("An older version of Asset Tracker is running. Restarting it…", flush=True)
+        if not stop_outdated_tracker(port):
+            parser.exit(1, "An older Asset Tracker is still running and could not be stopped automatically.\n"
+                           "Close its window (or press Ctrl+C in it), then start Asset Tracker again.\n")
     try:
         # A reverse proxy on the same machine handles public HTTPS.
         server = AssetTrackerServer(("127.0.0.1", port), AssetTrackerHandler)
@@ -946,16 +1022,31 @@ def main():
         parser.exit(1, f"Unable to start Asset Tracker: {error}\n")
     if port == 0:
         url = f"http://localhost:{server.server_port}"
+    token_path = None
+    if not public_origin:
+        server.shutdown_token = secrets.token_urlsafe(32)
+        token_path = shutdown_token_path(server.server_port)
+        try:
+            token_path.parent.mkdir(parents=True, exist_ok=True)
+            token_path.write_text(server.shutdown_token, encoding="utf-8")
+        except OSError:
+            token_path = None
     print(f"Asset Tracker is running at {url}", flush=True)
     print("Press Ctrl+C to stop.", flush=True)
     try:
-        if arguments.open_browser:
+        if show_page:
             webbrowser.open(url)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
+        if token_path:
+            try:
+                if token_path.read_text(encoding="utf-8") == server.shutdown_token:
+                    token_path.unlink()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

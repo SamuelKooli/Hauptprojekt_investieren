@@ -13,7 +13,7 @@ python -m venv .venv
 
 The Windows starter uses `.venv` automatically when it exists. Charts and portfolio storage can still run without the AI dependencies or an API key; the research panel explains what is missing.
 
-**On Windows, double-click `Start Asset Tracker.cmd`.** It starts the server on port 8000 and opens **http://localhost:8000** in your default browser. If Asset Tracker is already running, it just opens the existing server. Keep the server window open while using the app; close it or press Ctrl+C to stop. After restarting your computer, run the starter again.
+**On Windows, double-click `Start Asset Tracker.cmd`.** It starts the server on port 8000 and opens **http://localhost:8000** in your default browser. If Asset Tracker is already running with the same code, it just opens the existing server. If the running server is from an older version (for example after `git pull`), the starter stops it and starts the new one, so new pages and routes work without a manual restart. It does this with a random token that the server writes to `data/` at startup; web pages cannot read it. Keep the server window open while using the app; close it or press Ctrl+C to stop. After restarting your computer, run the starter again.
 
 You can also type **http://localhost:8000** directly into your browser's address bar while the server is running. This address points to your own computer.
 
@@ -32,6 +32,14 @@ On this project's current Windows machine, Python is installed but its launcher 
 ```
 
 Opening `index.html` directly or using only a static HTML preview will display the layout, but cannot load the Python API.
+
+## Open it from the GitHub Pages link
+
+The GitHub Pages address only serves a start page; the app itself always runs on your computer. When the local server is running, the page switches to **http://localhost:8000** by itself. Otherwise it waits and checks every few seconds. Chrome may ask once whether the page may access devices on your local network; allow it for the automatic switch. Safari blocks the check, so use the **Open localhost:8000** link there.
+
+**Start button (Windows).** Double-click `Enable Start Button.cmd` once in the project folder. It registers the `assettracker://` link type for your Windows user (`HKCU\Software\Classes\assettracker`, no admin rights). The **Start Asset Tracker** button on the start page then runs `Start Asset Tracker.cmd --from-link` from this folder; the browser asks before it opens the link. The link's contents are ignored, so a web page can at most start your own local server, after your confirmation. Run the script again after moving the folder; `Disable Start Button.cmd` removes the registration. With `--from-link` the starter passes `--open --no-browser` to the server, so it reuses or restarts a server without opening a second tab.
+
+**First-time visitors** see download and setup steps on the same page: download the ZIP from GitHub, install Python 3.11 or newer, then run `Start Asset Tracker.cmd`. Every person runs a separate copy with separate accounts and data.
 
 ## Host on your own server
 
@@ -70,6 +78,9 @@ The Python server checks the session before allowing market, portfolio, goal, sa
 | `ai_budget.py` | Shared local spending estimates, reservations and daily/monthly limits. |
 | `prompts.py` | The complete English analysis and chat instructions, with a cache version. |
 | `Start Asset Tracker.cmd` | Finds Python, starts the local app and opens the default browser. |
+| `Enable Start Button.cmd` / `Disable Start Button.cmd` | Register or remove the `assettracker://` link that lets the GitHub Pages start button run the local starter. |
+| `launcher.js` | On GitHub Pages, replaces the app with a start page that finds the local server and switches to it. |
+| `holdings.js` | Home view table: value, today, last month, gain since purchase and weight of every holding. |
 
 ## Where the prices come from
 

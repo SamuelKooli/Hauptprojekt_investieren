@@ -2,6 +2,11 @@
 setlocal
 cd /d "%~dp0"
 
+rem The assettracker:// start button passes --from-link. Its web page switches
+rem over by itself, so the server must not open a second browser tab.
+set "ASSET_TRACKER_ARGS=--open"
+if /i "%~1"=="--from-link" set "ASSET_TRACKER_ARGS=--open --no-browser"
+
 rem Find a standard Python installation, including an unregistered Windows install.
 set "ASSET_TRACKER_PYTHON="
 if exist ".venv\Scripts\python.exe" (
@@ -23,15 +28,15 @@ pause
 exit /b 1
 
 :local_python
-"%ASSET_TRACKER_PYTHON%" server.py --open
+"%ASSET_TRACKER_PYTHON%" server.py %ASSET_TRACKER_ARGS%
 goto finished
 
 :python_launcher
-py -3 server.py --open
+py -3 server.py %ASSET_TRACKER_ARGS%
 goto finished
 
 :python_path
-python server.py --open
+python server.py %ASSET_TRACKER_ARGS%
 
 :finished
 if errorlevel 1 pause
