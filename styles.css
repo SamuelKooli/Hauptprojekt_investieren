@@ -3354,3 +3354,37 @@ body {
     padding: 8px;
   }
 }
+
+/* GitHub Pages: only the launcher is shown; the app itself lives on localhost. */
+.is-launcher body > :not(#launcher) {
+  display: none !important;
+}
+.launcher {
+  max-width: 460px;
+  margin: 12vh auto 0;
+  padding: 28px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  line-height: 1.55;
+}
+.launcher h1 {
+  margin-bottom: 8px;
+  font-size: 22px;
+  letter-spacing: -.3px;
+}
+.launcher p,
+.launcher ol {
+  margin: 0 0 12px;
+  color: var(--muted);
+}
+.launcher ol {
+  padding-left: 20px;
+}
+.launcher-status {
+  color: var(--ink) !important;
+  font-weight: 600;
+}
+.launcher .primary-button {
+  text-decoration: none;
+}

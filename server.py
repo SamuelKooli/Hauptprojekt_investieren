@@ -46,6 +46,7 @@ STATIC_FILES = {
     "/accounts.js": ("accounts.js", "text/javascript"),
     "/sales.js": ("sales.js", "text/javascript"),
     "/holdings.js": ("holdings.js", "text/javascript"),
+    "/launcher.js": ("launcher.js", "text/javascript"),
 }
 # A fixed set of locks coalesces requests without growing for every new symbol.
 FETCH_LOCKS = [threading.Lock() for _ in range(32)]
