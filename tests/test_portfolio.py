@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 import portfolio
 import server
 from test_market_data import yahoo_response
+from http_auth import sign_in_fixture
 
 
 def position(symbol="TSLA", **changes):
@@ -149,6 +150,8 @@ class PortfolioHttpTests(unittest.TestCase):
         self.database = Path(self.directory.name) / "temporary.sqlite3"
         self.http = server.AssetTrackerServer(("127.0.0.1", 0), QuietHandler)
         self.http.database = self.database
+        self.legacy_database = self.database
+        self.cookie, _, self.database = sign_in_fixture(self.http)
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.http.server_port}"
@@ -161,7 +164,7 @@ class PortfolioHttpTests(unittest.TestCase):
         self.directory.cleanup()
 
     def request(self, path, body=None, content_type="application/json"):
-        request = Request(self.base + path, data=body, headers={"Content-Type": content_type})
+        request = Request(self.base + path, data=body, headers={"Content-Type": content_type, "Cookie": self.cookie})
         try:
             response = urlopen(request, timeout=3)
         except HTTPError as error:
@@ -174,7 +177,7 @@ class PortfolioHttpTests(unittest.TestCase):
         with patch.object(server, "get_chart", return_value=company()) as chart:
             status, data = self.request("/api/positions", json.dumps(position()).encode())
             self.assertEqual(status, 201)
-            chart.assert_called_once_with("TSLA", "1mo", database=self.database, require_identity=True)
+            chart.assert_called_once_with("TSLA", "1mo", database=self.legacy_database, require_identity=True)
             self.assertEqual(data["position"]["name"], "Verified company")
             duplicate, _ = self.request("/api/positions", json.dumps(position()).encode())
             self.assertEqual(duplicate, 409)

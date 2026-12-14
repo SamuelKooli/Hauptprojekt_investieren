@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from ai_provider import ClaudeProvider, DEFAULT_MODEL, ProviderError
+from ai_provider import ClaudeProvider, DEFAULT_MODEL, ProviderError, WebKeyError, verify_web_key
 from ai_budget import BudgetLedger
 
 
@@ -59,6 +59,40 @@ class ProviderTests(unittest.TestCase):
         patched.start()
         self.addCleanup(patched.stop)
         return client, sdk
+
+    def test_web_key_verification_uses_only_direct_model_metadata(self):
+        client = Mock()
+        sdk = Mock()
+        sdk.Anthropic.return_value = client
+        with patch.dict("os.environ", {"ANTHROPIC_ANALYSIS_MODEL": "report", "ANTHROPIC_CHAT_MODEL": "chat"}, clear=True), \
+                patch("ai_provider.import_module", return_value=sdk):
+            verify_web_key("test-secret")
+        self.assertEqual(sdk.Anthropic.call_args.kwargs["base_url"], "https://api.anthropic.com")
+        self.assertEqual([call.kwargs["model_id"] for call in client.models.retrieve.call_args_list], ["report", "chat"])
+        client.messages.create.assert_not_called()
+        client.close.assert_called_once()
+
+    def test_web_key_never_reaches_a_custom_connection(self):
+        for name in ("ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_AUTH_TOKEN"):
+            with self.subTest(name=name), patch.dict("os.environ", {name: "custom-setting"}, clear=True), \
+                    patch("ai_provider.import_module") as load, self.assertRaises(WebKeyError) as failed:
+                verify_web_key("test-secret")
+            self.assertNotIn("test-secret", str(failed.exception))
+            load.assert_not_called()
+
+    def test_web_key_rejection_is_redacted_and_local_session_stays_valid(self):
+        rejection = RuntimeError("Authorization: Bearer test-secret")
+        rejection.status_code = 401
+        sdk = Mock()
+        client = sdk.Anthropic.return_value
+        client.models.retrieve.side_effect = rejection
+        with patch.dict("os.environ", {}, clear=True), patch("ai_provider.import_module", return_value=sdk), \
+                self.assertRaises(WebKeyError) as failed:
+            verify_web_key("test-secret")
+        self.assertEqual(failed.exception.status, 422)
+        self.assertIn("401", str(failed.exception))
+        self.assertNotIn("test-secret", str(failed.exception))
+        client.close.assert_called_once()
 
     def test_missing_key_does_not_load_sdk_or_attempt_request(self):
         provider = ClaudeProvider(api_key="")
@@ -153,6 +187,19 @@ class ProviderTests(unittest.TestCase):
         ])])
         result = self.provider.generate("Instructions", [{"role": "user", "content": "Assess"}])
         self.assertIn("three-search limit", result["warnings"][0])
+
+    def test_recommendation_starts_with_final_answer_after_web_search(self):
+        native = [
+            {"type": "text", "text": "I will look up the latest filing."},
+            {"type": "server_tool_use", "id": "tool-1", "name": "web_search"},
+            {"type": "web_search_tool_result", "tool_use_id": "tool-1", "content": []},
+            {"type": "text", "text": "Buy — Cash flow improved.", "citations": [
+                {"url": "https://example.com/filing", "title": "Company filing"}]},
+        ]
+        self.fake_sdk([response(native)])
+        result = self.provider.generate("Instructions", [{"role": "user", "content": "Assess"}])
+        self.assertEqual(result["blocks"], [{"text": native[-1]["text"], "citations": native[-1]["citations"]}])
+        self.assertEqual(result["messages"][0]["content"], native)
 
     def test_provider_errors_never_expose_sdk_messages_or_api_key(self):
         for code, expected_status in [(401, 503), (402, 503), (403, 503), (429, 429), (400, 502), (500, 502)]:

@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 from ai_service import AIService
 from portfolio import add_position
 import server
+from http_auth import sign_in_fixture
 
 
 class FakeProvider:
@@ -24,7 +25,7 @@ class FakeProvider:
 
     def generate(self, system, messages):
         self.calls.append((system, messages))
-        text = "Assessment\nMixed. This is an explicit test fixture."
+        text = "Hold — This is an explicit test fixture."
         return {"blocks": [{"text": text, "citations": [{"url": "https://example.com/filing", "title": "Test filing"}]}],
                 "messages": [{"role": "assistant", "content": [{"type": "text", "text": text}]}],
                 "model": "test-model", "usage": {}, "warnings": []}
@@ -49,10 +50,11 @@ class AIHttpTests(unittest.TestCase):
                      {"symbol": "AAPL", "name": "Apple", "exchange": "NASDAQ", "instrumentType": "EQUITY"},
                      self.database)
         self.provider = FakeProvider()
-        self.service = AIService(self.database, quote, self.provider)
         self.http = server.AssetTrackerServer(("127.0.0.1", 0), QuietHandler)
         self.http.database = self.database
-        self.http.ai_service = self.service
+        self.cookie, user, self.database = sign_in_fixture(self.http)
+        self.service = AIService(self.database, quote, self.provider)
+        self.http.ai_services = {user["id"]: self.service}
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.http.server_port}"
@@ -67,7 +69,7 @@ class AIHttpTests(unittest.TestCase):
     def request(self, path, method="GET", body=None, headers=None):
         encoded = json.dumps(body).encode() if body is not None else None
         request = Request(self.base + path, data=encoded, method=method,
-                          headers={"Content-Type": "application/json", **(headers or {})})
+                          headers={"Content-Type": "application/json", "Cookie": self.cookie, **(headers or {})})
         try:
             response = urlopen(request, timeout=3)
         except HTTPError as error:
@@ -93,6 +95,7 @@ class AIHttpTests(unittest.TestCase):
         result = self.wait_ready("/api/analyses")
         self.assertEqual(result["analyses"][0]["symbol"], "AAPL")
         self.assertTrue(result["analyses"][0]["analysis"]["blocks"])
+        self.assertEqual(result["analyses"][0]["analysis"]["recommendation"], "Hold")
         self.request("/api/analyses", "POST", {})
         self.assertEqual(len(self.provider.calls), 1)
 

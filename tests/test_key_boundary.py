@@ -19,6 +19,7 @@ from ai_provider import ClaudeProvider
 from ai_service import AIService
 from portfolio import add_position
 import server
+from http_auth import sign_in_fixture
 
 
 TEST_KEY = "sentinel-test-key-backend-only"
@@ -42,7 +43,7 @@ class FakeSDK:
             # Simulate an unsafe SDK exception without involving a real credential.
             raise RuntimeError("Private SDK request included " + TEST_KEY)
         return SimpleNamespace(
-            content=[{"type": "text", "text": "Mixed. The available evidence needs scrutiny.", "citations": [{
+            content=[{"type": "text", "text": "Hold — The new orders support the existing position.", "citations": [{
                 "type": "web_search_result_location", "url": "https://example.com/filing",
                 "title": "Explicit test filing", "encrypted_index": "test-index",
             }]}],
@@ -74,10 +75,11 @@ class KeyBoundaryTests(unittest.TestCase):
         self.sdk_patch.start()
         self.addCleanup(self.sdk_patch.stop)
         provider = ClaudeProvider(api_key=TEST_KEY, model="claude-sonnet-5-5")
-        self.service = AIService(self.database, market_data, provider=provider)
         self.http = server.AssetTrackerServer(("127.0.0.1", 0), QuietHandler)
         self.http.database = self.database
-        self.http.ai_service = self.service
+        self.cookie, user, self.database = sign_in_fixture(self.http)
+        self.service = AIService(self.database, market_data, provider=provider)
+        self.http.ai_services = {user["id"]: self.service}
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.http.server_port}"
@@ -91,7 +93,7 @@ class KeyBoundaryTests(unittest.TestCase):
 
     def request(self, path, body=None):
         encoded = json.dumps(body).encode() if body is not None else None
-        request = Request(self.base + path, data=encoded, headers={"Content-Type": "application/json"})
+        request = Request(self.base + path, data=encoded, headers={"Content-Type": "application/json", "Cookie": self.cookie})
         try:
             response = urlopen(request, timeout=3)
         except HTTPError as error:

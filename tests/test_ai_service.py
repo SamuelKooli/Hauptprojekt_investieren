@@ -12,7 +12,7 @@ import time
 import unittest
 import uuid
 
-from ai_service import AIError, AIService
+from ai_service import AIError, AIService, read_recommendation, split_development
 import portfolio
 
 
@@ -22,6 +22,7 @@ class FakeProvider:
         self.configured = True
         self.block = None
         self.fail = None
+        self.text = "Hold — Cash flow still covers the existing dividend."
         self._lock = threading.Lock()
         self.active = 0
         self.max_active = 0
@@ -41,7 +42,7 @@ class FakeProvider:
                 self.block(call)
             if self.fail:
                 self.fail(call)
-            text = "Assessment\nMixed. Check the evidence before changing the goal."
+            text = self.text
             citations = [{"url": "https://example.com/report", "title": "Dated company report"}]
             native = [{"type": "text", "text": text, "citations": [
                 {"type": "web_search_result_location", "url": citations[0]["url"],
@@ -64,8 +65,8 @@ class AIServiceTests(unittest.TestCase):
         self.chart_calls = []
         self.service = self.new_service()
 
-    def new_service(self):
-        service = AIService(self.database, self.chart, self.provider, clock=lambda: self.now)
+    def new_service(self, provider_gate=None):
+        service = AIService(self.database, self.chart, self.provider, clock=lambda: self.now, provider_gate=provider_gate)
         self.addCleanup(service.close)
         return service
 
@@ -130,6 +131,9 @@ class AIServiceTests(unittest.TestCase):
         assessment = self.await_analyses()[0]
         self.assertEqual(assessment["status"], "ready")
         self.assertEqual(assessment["analysis"]["day"], "2026-11-30")
+        self.assertEqual(assessment["analysis"]["format"], "brief")
+        self.assertEqual(assessment["analysis"]["recommendation"], "Hold")
+        self.assertEqual(assessment["analysis"]["rationale"], "Cash flow still covers the existing dividend.")
         self.assertEqual(assessment["analysis"]["marketSnapshot"]["currency"], "USD")
         self.service.close()
         self.service = self.new_service()
@@ -137,6 +141,102 @@ class AIServiceTests(unittest.TestCase):
         self.assertEqual(again["analysis"], assessment["analysis"])
         self.assertFalse(again["outdated"])
         self.assertEqual(len(self.provider.calls), 1)
+
+    def test_only_one_explicit_action_with_a_reason_qualifies_as_a_recommendation(self):
+        for label in ("Buy", "Hold", "Sell"):
+            blocks = [{"text": "**" + label.upper() + "** —"}, {"text": "Cash flow rose 2.8%.\n\nWatch costs next quarter."}]
+            self.assertEqual(read_recommendation(blocks, required=True), (label, "Cash flow rose 2.8%."))
+        reason = "The company can buy back shares and hold enough cash to fund its plans."
+        self.assertEqual(read_recommendation([{"text": "Buy — " + reason}]), ("Buy", reason))
+        for text in ("Buy", "Sell — ", "Buy or Sell — Earnings changed.", "Buy — Orders grew.\nSell — Costs rose.",
+                     "Buy — Orders grew; Sell — Costs rose.", "Hold — Cash flow grew, but Sell — Costs rose.",
+                     "Sell-side estimates fell.", "Hold times improved.", "Analysts say Buy — orders grew.",
+                     "Mixed — Pricing is improving.", "Hold: —"):
+            with self.subTest(text=text):
+                self.assertEqual(read_recommendation([{"text": text}]), (None, None))
+                with self.assertRaises(AIError):
+                    read_recommendation([{"text": text}], required=True)
+
+    def test_unavailable_evidence_and_malformed_output_never_become_ready_or_auto_retry(self):
+        self.add()
+        for attempt, (text, issue) in enumerate((
+                ("Evidence unavailable", "too little reliable evidence"), ("A generic assessment.", "recommendation")), 1):
+            self.provider.text = text
+            self.service.ensure_analyses(retry=True)
+            result = self.await_analyses()[0]
+            self.assertEqual(result["status"], "error")
+            self.assertIn(issue, result["error"])
+            self.assertIsNone(result["analysis"])
+            self.service.ensure_analyses()
+            self.assertEqual(len(self.provider.calls), attempt)
+        self.provider.text = "Sell — Orders declined and margins fell."
+        self.service.ensure_analyses(retry=True)
+        self.assertEqual(self.await_analyses()[0]["analysis"]["recommendation"], "Sell")
+
+    def test_only_recent_dated_news_with_its_own_source_is_published(self):
+        source = {"url": "https://example.com/announcement", "title": "Company release"}
+        recommendation = {"text": "Buy — Orders grew.", "citations": [source]}
+        body = {"text": "The company signed a new supply contract.", "citations": [source]}
+        expected = {"day": "2026-11-24", "text": body["text"], "sourceUrl": source["url"], "sourceLabel": source["title"]}
+        header = {"text": "Update 2026-11-24 — ", "citations": []}
+        report_day = "2026-11-30"
+        self.assertEqual(split_development([recommendation, header, body], report_day), ([recommendation], expected))
+        for day in ("2026-12-01", "2026-11-23", "2026-11-31"):
+            self.assertEqual(split_development([recommendation, {"text": f"Update {day} — "}, body], report_day),
+                             ([recommendation], None))
+        for citations in ([], [{"url": "javascript:alert(1)"}], [{"url": "https://user@unsafe.example/"}]):
+            self.assertEqual(split_development([recommendation, {**header, "citations": [source]},
+                                                {**body, "citations": citations}], report_day), ([recommendation], None))
+        self.assertEqual(split_development([recommendation, header, body, header, body], report_day), ([recommendation], None))
+        # A citation can fall between parts of the date header or within the event sentence.
+        split_header = [recommendation, {"text": "Update", "citations": [source]}, {"text": "2026-11-24"}, {"text": "—"}]
+        self.assertEqual(split_development([*split_header, {"text": "The company signed a new"}, {"text": "supply contract.",
+                                            "citations": [source]}], report_day), ([recommendation], expected))
+        self.assertEqual(split_development([*split_header, {**body, "citations": []}], report_day), ([recommendation], None))
+        unrelated = {"text": "\n\nA different forecast needs closer scrutiny.", "citations": [source]}
+        self.assertEqual(split_development([recommendation, header, {**body, "citations": []}, unrelated], report_day),
+                         ([recommendation], None))
+        self.assertEqual(split_development([recommendation, header, body, unrelated], report_day), ([recommendation], None))
+
+    def test_development_is_saved_separately_and_does_not_replace_the_rationale(self):
+        self.add()
+        self.provider.text = "Buy — The company's order book grew 8.5%.\n\nUpdate 2026-11-30 — The company won a new contract."
+        self.service.ensure_analyses()
+        result = self.await_analyses()[0]["analysis"]
+        self.assertEqual(result["development"], {"day": "2026-11-30", "text": "The company won a new contract.",
+                                                  "sourceUrl": "https://example.com/report", "sourceLabel": "Dated company report"})
+        self.assertEqual(result["rationale"], "The company's order book grew 8.5%.")
+        self.assertNotIn("Update", result["blocks"][0]["text"])
+        self.assertEqual(len(result["blocks"][0]["citations"]), 1)
+
+    def test_existing_sentiment_report_is_outdated_until_a_fresh_action_is_generated(self):
+        self.add()
+        self.service.ensure_analyses()
+        saved = self.await_analyses()[0]["analysis"]
+        # Older payloads used sentiment prose and were cached under the previous prompt identity.
+        old = {key: value for key, value in saved.items() if key not in ("recommendation", "rationale")}
+        old.update(cacheKey="old-prompt-key", promptVersion="2026-12-14.1",
+                   blocks=[{"text": "Favorable — Orders improved.", "citations": []}])
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("UPDATE ai_analyses SET cache_key=?, prompt_version=?, payload=?",
+                               (old["cacheKey"], old["promptVersion"], json.dumps(old)))
+        previous = self.service.get_analyses()["analyses"][0]
+        self.assertTrue(previous["outdated"])
+        self.assertEqual(previous["analysis"], old)
+        self.service.ensure_analyses()
+        self.assertEqual(self.await_analyses()[0]["analysis"]["recommendation"], "Hold")
+        self.assertEqual(len(self.provider.calls), 2)
+
+    def test_chat_marks_explicit_recommendations_and_leaves_factual_answers_unlabelled(self):
+        self.add()
+        self.provider.text = "Buy — The new contract improves the outlook for Apple."
+        self.service.send_chat(self.chat_payload(message="What is your recommendation on Apple?"))
+        self.assertEqual(self.await_chat()["messages"][-1]["recommendation"], "Buy")
+        self.provider.text = "A buyback is the repurchase of a company's own stock."
+        self.service.send_chat(self.chat_payload(message="What is a buyback?"))
+        message = self.await_chat()["messages"][-1]
+        self.assertIsNone(message["recommendation"])
+        self.assertEqual(message["blocks"][0]["text"], self.provider.text)
 
     def test_midnight_in_zurich_invalidates_cache_before_utc_midnight(self):
         self.add()
@@ -444,6 +544,58 @@ class AIServiceTests(unittest.TestCase):
         release.set()
         self.await_condition(lambda: all(not worker.is_alive() for worker in self.service._workers))
         self.assertEqual(self.provider.calls, [])
+
+    def blocked_provider_gate(self):
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class Gate:
+            def __enter__(self):
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("The isolated test gate was not released")
+
+            def __exit__(self, *_):
+                return False
+
+        self.service.close()
+        self.service = self.new_service(provider_gate=Gate())
+        return entered, release
+
+    def test_shutdown_while_assessment_waits_for_shared_slot_does_not_start_paid_call(self):
+        self.add()
+        entered, release = self.blocked_provider_gate()
+        self.service.ensure_analyses()
+        self.assertTrue(entered.wait(2))
+        self.service.close()
+        release.set()
+        self.await_condition(lambda: all(not worker.is_alive() for worker in self.service._workers))
+        self.assertEqual(self.provider.calls, [])
+
+    def test_shutdown_while_chat_waits_for_shared_slot_does_not_start_paid_call(self):
+        self.add()
+        entered, release = self.blocked_provider_gate()
+        self.service.send_chat(self.chat_payload())
+        self.assertTrue(entered.wait(2))
+        self.service.close()
+        release.set()
+        self.await_condition(lambda: all(not worker.is_alive() for worker in self.service._workers))
+        self.assertEqual(self.provider.calls, [])
+
+    def test_goal_edit_while_waiting_for_shared_slot_skips_obsolete_assessment(self):
+        self.add()
+        entered, release = self.blocked_provider_gate()
+        self.service.ensure_analyses()
+        self.assertTrue(entered.wait(2))
+        portfolio.update_goal("AAPL", "Hold for ten years", self.database)
+        release.set()
+        self.await_condition(lambda: self.service._queue.unfinished_tasks == 0)
+        self.assertEqual(self.provider.calls, [])
+        self.service.ensure_analyses()
+        result = self.await_analyses()[0]
+        self.assertEqual(len(self.provider.calls), 1)
+        self.assertEqual(result["analysis"]["goal"], "Hold for ten years")
 
 
 if __name__ == "__main__":

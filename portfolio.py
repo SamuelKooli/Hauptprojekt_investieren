@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+import uuid
 
 
 MAX_POSITIONS = 30
@@ -58,6 +59,12 @@ def validate_position(payload):
     }
 
 
+def validate_revision(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value, re.ASCII):
+        raise PortfolioError("Reload your portfolio and provide its current position revision.")
+    return value
+
+
 def open_positions(database):
     database = Path(database)
     database.parent.mkdir(parents=True, exist_ok=True)
@@ -68,11 +75,13 @@ def open_positions(database):
         "symbol TEXT PRIMARY KEY, name TEXT NOT NULL, exchange TEXT NOT NULL, "
         "quantity TEXT NOT NULL, average_price TEXT NOT NULL, currency TEXT NOT NULL, "
         "created_at INTEGER NOT NULL, investment_goal TEXT NOT NULL DEFAULT '', "
-        "goal_version INTEGER NOT NULL DEFAULT 0)"
+        "goal_version INTEGER NOT NULL DEFAULT 0, revision TEXT NOT NULL DEFAULT '')"
     )
     # Upgrade existing portfolios without rebuilding the table or changing purchases.
     columns = {row[1] for row in connection.execute("PRAGMA table_info(positions)")}
-    if not {"investment_goal", "goal_version"}.issubset(columns):
+    if not {"investment_goal", "goal_version", "revision"}.issubset(columns) or connection.execute(
+        "SELECT 1 FROM positions WHERE revision = '' LIMIT 1"
+    ).fetchone():
         with connection:
             connection.execute("BEGIN IMMEDIATE")
             # Another request may have completed the upgrade while this one waited.
@@ -81,6 +90,11 @@ def open_positions(database):
                 connection.execute("ALTER TABLE positions ADD COLUMN investment_goal TEXT NOT NULL DEFAULT ''")
             if "goal_version" not in columns:
                 connection.execute("ALTER TABLE positions ADD COLUMN goal_version INTEGER NOT NULL DEFAULT 0")
+            if "revision" not in columns:
+                connection.execute("ALTER TABLE positions ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
+            # Each old holding gets its own token. Removing and buying the same
+            # symbol again must never make an obsolete edit valid a second time.
+            connection.execute("UPDATE positions SET revision = lower(hex(randomblob(16))) WHERE revision = ''")
     return connection
 
 
@@ -96,6 +110,7 @@ def serialize_position(row):
         "currency": row["currency"], "costBasis": decimal_text(cost_basis),
         "createdAt": row["created_at"],
         "investmentGoal": row["investment_goal"], "goalVersion": row["goal_version"],
+        "revision": row["revision"],
     }
 
 
@@ -118,11 +133,57 @@ def update_goal(symbol, goal, database):
                 raise PortfolioError("This stock is not in your portfolio.", status=404)
             if row["investment_goal"] != goal:
                 connection.execute(
-                    "UPDATE positions SET investment_goal = ?, goal_version = goal_version + 1 WHERE symbol = ?",
-                    (goal, symbol),
+                    "UPDATE positions SET investment_goal = ?, goal_version = goal_version + 1, revision = ? WHERE symbol = ?",
+                    (goal, uuid.uuid4().hex, symbol),
                 )
             row = connection.execute("SELECT * FROM positions WHERE symbol = ?", (symbol,)).fetchone()
     return serialize_position(row)
+
+
+def update_position(symbol, payload, database):
+    """Correct a holding without inventing a purchase or a realized sale."""
+    symbol = normalize_symbol(symbol)
+    if not isinstance(payload, dict) or set(payload) != {"quantity", "averagePrice", "currency", "revision"}:
+        raise PortfolioError("Provide quantity, averagePrice, currency and the current position revision.")
+    revision = validate_revision(payload["revision"])
+    position = validate_position({
+        "symbol": symbol, "quantity": payload["quantity"],
+        "averagePrice": payload["averagePrice"], "currency": payload["currency"],
+    })
+    with closing(open_positions(database)) as connection:
+        with connection:
+            # The revision check shares the write lock with the correction. A
+            # sale or another tab cannot change the holding between those steps.
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM positions WHERE symbol = ?", (symbol,)).fetchone()
+            if row is None:
+                raise PortfolioError("This stock is not in your portfolio.", status=404)
+            if row["revision"] != revision:
+                raise PortfolioError("This position changed. Reload your portfolio before editing it.", status=409)
+            connection.execute(
+                "UPDATE positions SET quantity = ?, average_price = ?, currency = ?, revision = ? WHERE symbol = ?",
+                (position["quantity"], position["averagePrice"], position["currency"], uuid.uuid4().hex, symbol),
+            )
+            row = connection.execute("SELECT * FROM positions WHERE symbol = ?", (symbol,)).fetchone()
+    return serialize_position(row)
+
+
+def remove_position(symbol, payload, database):
+    """Remove an incorrect holding while keeping all sale and AI history."""
+    symbol = normalize_symbol(symbol)
+    if not isinstance(payload, dict) or set(payload) != {"revision"}:
+        raise PortfolioError("Provide the current position revision.")
+    revision = validate_revision(payload["revision"])
+    with closing(open_positions(database)) as connection:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT revision FROM positions WHERE symbol = ?", (symbol,)).fetchone()
+            if row is None:
+                raise PortfolioError("This stock is not in your portfolio.", status=404)
+            if row["revision"] != revision:
+                raise PortfolioError("This position changed. Reload your portfolio before removing it.", status=409)
+            connection.execute("DELETE FROM positions WHERE symbol = ?", (symbol,))
+    return symbol
 
 
 def add_position(payload, quote, database):
@@ -142,10 +203,10 @@ def add_position(payload, quote, database):
             if count >= MAX_POSITIONS:
                 raise PortfolioError("Your portfolio can contain up to 30 stocks.", status=409)
             connection.execute(
-                "INSERT INTO positions (symbol, name, exchange, quantity, average_price, currency, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO positions (symbol, name, exchange, quantity, average_price, currency, created_at, revision) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (position["symbol"], quote["name"].strip(), quote.get("exchange") or "Unknown exchange",
-                 position["quantity"], position["averagePrice"], position["currency"], int(time.time())),
+                 position["quantity"], position["averagePrice"], position["currency"], int(time.time()), uuid.uuid4().hex),
             )
             row = connection.execute("SELECT * FROM positions WHERE symbol = ?", (position["symbol"],)).fetchone()
     return serialize_position(row)

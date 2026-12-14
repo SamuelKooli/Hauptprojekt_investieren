@@ -11,6 +11,7 @@ from ai_budget import BudgetError
 DEFAULT_ANALYSIS_MODEL = "claude-haiku-5-5"
 DEFAULT_CHAT_MODEL = "claude-sonnet-5-5"
 DEFAULT_MODEL = DEFAULT_CHAT_MODEL
+ANTHROPIC_API_URL = "https://api.anthropic.com"
 MAX_SEARCHES = 3
 MAX_CONTINUATIONS = 3
 RUN_TIMEOUT = 180
@@ -22,6 +23,44 @@ class ProviderError(Exception):
     def __init__(self, message, status=502):
         super().__init__(message)
         self.status = status
+
+
+class WebKeyError(ProviderError):
+    """A fixed public message for the local owner's key dialog."""
+
+
+def check_web_key_environment():
+    endpoint = os.environ.get("ANTHROPIC_BASE_URL", "").rstrip("/")
+    custom_auth = os.environ.get("ANTHROPIC_CUSTOM_HEADERS") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+    if (endpoint and endpoint != ANTHROPIC_API_URL) or custom_auth:
+        raise WebKeyError("Key entry requires a direct Anthropic connection. Clear custom API endpoints, headers or authentication overrides and restart the server.", 503)
+
+
+def verify_web_key(api_key):
+    """Check both configured model IDs using metadata calls before replacing the key."""
+    check_web_key_environment()
+    reports = ClaudeProvider(api_key=api_key, purpose="analysis")
+    chat = ClaudeProvider(api_key=api_key, purpose="chat")
+    client = None
+    try:
+        sdk = reports._sdk()
+        client = sdk.Anthropic(api_key=api_key, base_url=ANTHROPIC_API_URL, timeout=8, max_retries=0)
+        for model in dict.fromkeys((reports.model, chat.model)):
+            client.models.retrieve(model_id=model)
+    except ProviderError as error:
+        # _sdk only raises our fixed dependency message.
+        raise WebKeyError(str(error), 503) from None
+    except Exception as error:
+        safe = safe_provider_error(error)
+        # A provider rejection belongs to the submitted key, not the owner's login.
+        status = 422 if getattr(error, "status_code", None) in {400, 401, 402, 403, 404} else safe.status
+        raise WebKeyError(str(safe), status) from None
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 def plain_value(value):
@@ -72,7 +111,13 @@ def display_blocks(content):
     """Project native text blocks for display without changing stored provider history."""
     blocks = []
     for block in content:
-        if not isinstance(block, dict) or block.get("type") != "text":
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "web_search_tool_result":
+            # Only text after the final search belongs to the answer; native history keeps the full turn.
+            blocks.clear()
+            continue
+        if block.get("type") != "text":
             continue
         text = block.get("text")
         if not isinstance(text, str) or not text.strip():
@@ -140,6 +185,8 @@ def safe_provider_error(error):
         return ProviderError("The API key lacks permission (403). Check its Anthropic workspace permissions and access to the configured model.", 503)
     if status == 402:
         return ProviderError("Anthropic requires API billing or credits (402). Check the account's API credits and billing settings.", 503)
+    if status == 404:
+        return ProviderError("The configured Claude model was not found (404). Check model access in the Claude Console.", 503)
     if status == 429 or name == "RateLimitError":
         return ProviderError("Claude is rate limited or its API quota is exhausted. Wait before trying again.", 429)
     if "Timeout" in name or isinstance(error, TimeoutError):
@@ -195,7 +242,7 @@ class ClaudeProvider:
     def status(self):
         if not self.api_key:
             return {"configured": False, "model": self.model, "message":
-                    "Set ANTHROPIC_API_KEY in the server environment and restart Asset Tracker to enable Claude."}
+                    "The local owner can add a Claude API key under Research. The server also accepts ANTHROPIC_API_KEY at startup."}
         try:
             self._sdk()
         except ProviderError as error:

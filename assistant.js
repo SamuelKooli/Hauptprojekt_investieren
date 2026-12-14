@@ -27,12 +27,19 @@ const assistant = (() => {
   let renderedChatKey = "";
   let renderedChatContent = "";
   let initialized = false;
+  let positionsLoaded = false;
+  let analysesLoaded = false;
+  let portfolioFeedback = null;
+  let portfolioError = "";
+  let overviewContentKey = "";
+  let lastDailyCheck = "";
 
   async function request(url, options = {}) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
       const response = await fetch(url, { ...options, signal: controller.signal, cache: "no-store" });
+      if (response.status === 401) accountUI.sessionExpired();
       const data = await response.json();
       if (!response.ok) {
         const error = new Error(data.error || "The AI service could not complete this request.");
@@ -112,10 +119,38 @@ const assistant = (() => {
     }
   }
 
-  function appendResearch(container, blocks) {
+  const recommendations = ["Buy", "Hold", "Sell"];
+
+  function recommendationOf(report) {
+    return recommendations.includes(report?.recommendation) ? report.recommendation : null;
+  }
+
+  function recommendationBadge(action) {
+    const badge = document.createElement("span");
+    badge.className = "verdict-badge";
+    badge.dataset.verdict = action.toLowerCase();
+    badge.textContent = action;
+    return badge;
+  }
+
+  function appendResearch(container, blocks, includeSources = true, recommendation = null) {
     const headings = /^(Assessment|Goal fit|Evidence and counterargument|Main risks|What would change this view|Sources)$/i;
+    let opening = recommendation;
+    let awaitingReason = false;
     for (const block of blocks || []) {
-      const text = typeof block.text === "string" ? block.text : "";
+      let text = typeof block.text === "string" ? block.text : "";
+      // The badge already shows the action. Keep the original citations and reasoning.
+      if (text.trim() && opening) {
+        const label = text.match(/^\s*(?:\*\*)?(Buy|Hold|Sell)(?:\*\*)?\s*(?:[—–:\-]\s*|$)/i);
+        if (label && label[1].toLowerCase() === opening.toLowerCase()) {
+          text = text.slice(label[0].length);
+          awaitingReason = !text.trim();
+        }
+        opening = null;
+      } else if (text.trim() && awaitingReason) {
+        text = text.replace(/^\s*[—–:\-]\s*/, "");
+        awaitingReason = false;
+      }
       for (const paragraph of text.split(/\n\s*\n/).filter((part) => part.trim())) {
         const lines = paragraph.trim().split("\n");
         const heading = lines[0].replace(/^#{1,4}\s*/, "").replace(/^\*\*|\*\*:?$/g, "").replace(/:$/, "");
@@ -131,10 +166,12 @@ const assistant = (() => {
           container.append(element);
         }
       }
-      const sources = document.createElement("div");
-      sources.className = "research-sources";
-      appendSources(sources, [block]);
-      if (sources.childElementCount) container.append(sources);
+      if (includeSources) {
+        const sources = document.createElement("div");
+        sources.className = "research-sources";
+        appendSources(sources, [block]);
+        if (sources.childElementCount) container.append(sources);
+      }
     }
   }
 
@@ -145,9 +182,123 @@ const assistant = (() => {
     return first.length > 450 ? first.slice(0, 447).trimEnd() + "…" : first;
   }
 
+  function zurichDay(date = new Date()) {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Europe/Zurich", year: "numeric", month: "2-digit", day: "2-digit"
+    }).formatToParts(date);
+    const value = (type) => parts.find((part) => part.type === type).value;
+    return value("year") + "-" + value("month") + "-" + value("day");
+  }
+
+  function reportDate(analysis) {
+    let day = analysis?.day;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day || "")) {
+      const generated = analysis?.generatedAt;
+      if (!generated) return null;
+      const date = new Date(typeof generated === "number" ? generated * 1000 : generated);
+      if (Number.isNaN(date.getTime())) return null;
+      day = zurichDay(date);
+    }
+    const date = new Date(day + "T12:00:00Z");
+    if (Number.isNaN(date.getTime())) return null;
+    return { day, label: new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Europe/Zurich", day: "numeric", month: "short", year: "numeric"
+    }).format(date) };
+  }
+
+  function createPortfolioChange(change) {
+    const item = document.createElement("li");
+    const text = document.createElement("p");
+    text.textContent = change.text;
+    const meta = document.createElement("div");
+    meta.className = "overview-change-meta";
+    const symbol = document.createElement("strong");
+    symbol.textContent = change.symbol;
+    meta.append(symbol);
+    const date = reportDate(change);
+    if (date) {
+      const time = document.createElement("time");
+      time.dateTime = date.day;
+      time.textContent = date.label;
+      meta.append(time);
+    }
+    const source = document.createElement("span");
+    appendSources(source, [{ citations: [{ title: change.sourceLabel, url: change.sourceUrl }] }]);
+    if (!source.childElementCount) source.textContent = change.sourceLabel || "";
+    if (source.textContent) meta.append(source);
+    item.append(text, meta);
+    return item;
+  }
+
+  function renderOverview() {
+    const day = zurichDay();
+    const key = JSON.stringify([day, positionsLoaded, positions.size, portfolioError, analysesLoaded, analysisError,
+      configuration?.configured, configuration?.message, portfolioFeedback]);
+    if (key === overviewContentKey) return;
+    overviewContentKey = key;
+
+    let feedback = null;
+    let headline = "Loading portfolio…";
+    let reason = "";
+    if (portfolioError) {
+      headline = "Portfolio unavailable";
+      reason = portfolioError;
+    } else if (positionsLoaded && analysisError) {
+      headline = "Feedback unavailable";
+      reason = analysisError;
+    } else if (positionsLoaded && portfolioFeedback?.day === day
+        && (portfolioFeedback.status === "empty") === (positions.size === 0)) {
+      feedback = portfolioFeedback;
+      headline = feedback.headline;
+      reason = feedback.reason;
+    } else if (positionsLoaded && !positions.size) {
+      headline = "No positions yet";
+      reason = "Add a stock to receive daily feedback.";
+    } else if (positionsLoaded) {
+      if (!analysesLoaded) headline = "Checking today's feedback…";
+      else if (portfolioFeedback?.day && portfolioFeedback.day !== day) {
+        headline = "Awaiting today's feedback";
+        const previous = reportDate(portfolioFeedback);
+        if (previous) reason = "The latest portfolio review is dated " + previous.label + ".";
+      } else if (!portfolioFeedback) {
+        headline = "Server update needed";
+        reason = "Restart Asset Tracker and reload this page to see portfolio feedback.";
+      } else headline = "Feedback unavailable";
+    }
+
+    const recommendation = feedback?.status === "ready" ? recommendationOf(feedback) : null;
+    const summary = byId("overview-summary");
+    if (recommendation) summary.replaceChildren(recommendationBadge(recommendation));
+    else summary.textContent = headline;
+    byId("overview-basis").textContent = reason;
+    byId("overview-date").textContent = feedback ? reportDate(feedback).label + " · Zurich" : "";
+    const showSetup = positionsLoaded && positions.size && configuration?.configured === false
+      && (!feedback || ["unavailable", "partial"].includes(feedback.status)) && !portfolioError && !analysisError;
+    byId("overview-status").textContent = showSetup ? configuration.message || "The owner can configure Claude under Research." : "";
+
+    const changes = (feedback?.changes || []).filter((change) => change?.text).slice(0, 3);
+    const reviewed = ["ready", "partial"].includes(feedback?.status);
+    byId("overview-changes").hidden = !changes.length && !reviewed;
+    byId("overview-change-list").replaceChildren(...changes.map(createPortfolioChange));
+    const empty = byId("overview-no-changes");
+    empty.hidden = Boolean(changes.length) || !reviewed;
+    empty.textContent = "No material changes found in the past week's available records.";
+  }
+
+  function setPortfolioError(message) {
+    portfolioError = message;
+    renderAnalysis();
+  }
+
   function renderAnalysis() {
+    renderOverview();
     const position = positions.get(selectedSymbol);
     const entry = analyses.get(selectedSymbol);
+    const report = entry?.analysis;
+    const date = reportDate(report);
+    const outdated = entry?.outdated || (date && date.day !== zurichDay());
+    const current = position && entry?.status === "ready" && date && !outdated && !analysisError && !portfolioError;
+    const recommendation = current ? recommendationOf(report) : null;
     byId("assessment-symbol").textContent = selectedSymbol || "Your portfolio";
     byId("investment-goal-form").hidden = !position;
     byId("assessment-time").textContent = formatTime(entry?.analysis?.generatedAt);
@@ -168,32 +319,51 @@ const assistant = (() => {
     let message = "";
     if (!positions.size) message = "Search for a stock and add a position to begin your research.";
     else if (!position) message = "Daily assessments are available for stocks in your portfolio.";
-    else if (analysisError) message = analysisError;
+    else if (portfolioError || analysisError) message = portfolioError || analysisError;
     else if (entry?.status === "queued") message = "Your daily assessment is queued.";
     else if (entry?.status === "running") message = "Researching current evidence and your investment goal…";
     else if (entry?.error) message = entry.error;
     else if (entry?.status === "unavailable" || configuration?.configured === false) message = "Your goal can be saved while AI is unavailable.";
-    else if (!entry || entry.status === "missing") message = "Checking your daily assessment…";
-    if (entry?.outdated && entry.analysis) {
-      message += (message ? " " : "") + "Showing a previous assessment; its date or saved goal differs from the current request.";
+    else if (entry?.status === "missing" && configuration?.configured) message = "Your daily assessment is ready to generate.";
+    else if (!entry) message = "Checking your daily assessment…";
+    if (outdated && report) {
+      message += (message ? " " : "") + "Showing a previous assessment. Its date, saved goal or analysis instructions differ from the current request.";
+    } else if (report && !date) {
+      message += (message ? " " : "") + "The date of this saved assessment is unavailable.";
+    } else if (current && !recommendation) {
+      message += (message ? " " : "") + "This earlier report has no Buy, Hold or Sell recommendation.";
     }
     if (entry?.analysis?.warnings?.length) message += (message ? " " : "") + entry.analysis.warnings.join(" ");
     status.textContent = message;
-    status.classList.toggle("is-error", Boolean(analysisError || entry?.error));
-    byId("assessment-retry").hidden = !position || !(analysisError || entry?.status === "error");
+    status.classList.toggle("is-error", Boolean(portfolioError || analysisError || entry?.error));
+    const canGenerate = entry?.status === "missing" && configuration?.configured;
+    byId("assessment-retry").textContent = canGenerate ? "Generate assessment" : "Retry analysis";
+    byId("assessment-retry").hidden = !position || !(analysisError || entry?.status === "error" || canGenerate);
     byId("assessment-retry").disabled = entry?.status === "queued" || entry?.status === "running";
 
     const blocks = entry?.analysis?.blocks || [];
-    const key = selectedSymbol + JSON.stringify(blocks);
+    const brief = entry?.analysis?.format === "brief";
+    const key = selectedSymbol + JSON.stringify([brief, recommendation, blocks]);
     byId("assessment-result").hidden = !position || !blocks.length;
     if (key !== analysisContentKey) {
       analysisContentKey = key;
-      byId("assessment-summary").textContent = assessmentSummary(blocks);
+      byId("assessment-brief").hidden = !brief;
+      byId("assessment-summary").hidden = brief;
+      byId("assessment-details").hidden = brief;
+      byId("assessment-summary").textContent = brief ? "" : assessmentSummary(blocks);
+      byId("assessment-brief").replaceChildren();
       byId("assessment-content").replaceChildren();
       byId("assessment-sources").replaceChildren();
       byId("assessment-details").open = false;
-      appendResearch(byId("assessment-content"), blocks);
-      appendSources(byId("assessment-sources"), blocks, 3);
+      if (brief) {
+        const briefCopy = byId("assessment-brief");
+        if (recommendation) briefCopy.append(recommendationBadge(recommendation));
+        appendResearch(briefCopy, blocks, false, recommendation);
+        appendSources(byId("assessment-sources"), blocks);
+      } else {
+        appendResearch(byId("assessment-content"), blocks);
+        appendSources(byId("assessment-sources"), blocks, 3);
+      }
     }
   }
 
@@ -204,15 +374,18 @@ const assistant = (() => {
   }
 
   async function loadAnalyses(body) {
-    if (!body && ensuringAnalyses) return;
+    if (!body && ensuringAnalyses && positions.size) return;
     clearTimeout(analysisTimer);
     if (body) ensuringAnalyses++;
+    if (body || (positionsLoaded && !positions.size)) lastDailyCheck = zurichDay();
     const version = ++analysisVersion;
     try {
       const data = await request("/api/analyses", body ? jsonRequest("POST", body) : {});
       if (version !== analysisVersion) return;
       showConfiguration(data.configuration);
       analyses = new Map((data.analyses || []).map((entry) => [entry.symbol, entry]));
+      portfolioFeedback = data.portfolioFeedback || null;
+      analysesLoaded = true;
       // Another browser tab may have saved a goal. Preserve any local unsaved draft.
       for (const entry of analyses.values()) {
         const position = positions.get(entry.symbol);
@@ -238,25 +411,38 @@ const assistant = (() => {
     scheduleAnalysisPoll();
   }
 
+  function refreshForNewDay() {
+    if (!positionsLoaded || lastDailyCheck === zurichDay()) return;
+    if (!positions.size && !portfolioFeedback?.changes?.length) return;
+    // Closed portfolios can still have a recent sale. A read refreshes its seven-day window.
+    renderAnalysis();
+    loadAnalyses(positions.size ? {} : undefined);
+  }
+
   async function saveGoal(event) {
     event.preventDefault();
     const symbol = selectedSymbol;
     if (!positions.has(symbol) || savingGoals.has(symbol)) return;
+    const previousRevision = positions.get(symbol).revision;
     const goal = byId("investment-goal").value.trim();
     savingGoals.add(symbol);
     goalMessages.delete(symbol);
     renderAnalysis();
     try {
       const data = await request("/api/positions/" + encodeURIComponent(symbol) + "/goal", jsonRequest("PUT", { investmentGoal: goal }));
-      positions.set(symbol, data.position);
+      if (positions.get(symbol)?.revision === previousRevision) positions.set(symbol, data.position);
       const previous = analyses.get(symbol);
+      portfolioFeedback = null;
+      analysesLoaded = false;
       if (previous && previous.goalVersion !== data.position.goalVersion) {
         analyses.set(symbol, { ...previous, status: "missing", outdated: Boolean(previous.analysis) });
       }
       // Keep any newer edit the user typed while the save request was running.
       if ((goalDrafts.get(symbol) || "").trim() === goal) goalDrafts.set(symbol, data.position.investmentGoal || "");
       goalMessages.set(symbol, { text: "Goal saved." });
-      document.dispatchEvent(new CustomEvent("investment-goal-updated", { detail: { position: data.position } }));
+      document.dispatchEvent(new CustomEvent("investment-goal-updated", {
+        detail: { position: data.position, previousRevision }
+      }));
       loadAnalyses({});
     } catch (error) {
       goalMessages.set(symbol, { text: error.message, error: true });
@@ -344,6 +530,7 @@ const assistant = (() => {
         label.textContent = message.role === "user" ? "You" : "Claude";
         const copy = document.createElement("div");
         copy.className = "research-copy";
+        article.append(label);
         if (message.role === "user") {
           const paragraph = document.createElement("p");
           paragraph.textContent = message.text;
@@ -361,7 +548,9 @@ const assistant = (() => {
           retry.addEventListener("click", () => retryReply(context, message.id, messages));
           copy.append(paragraph, retry);
         } else {
-          appendResearch(copy, message.blocks || []);
+          const recommendation = recommendationOf(message);
+          if (recommendation) article.append(recommendationBadge(recommendation));
+          appendResearch(copy, message.blocks || [], true, recommendation);
           if (message.warnings?.length) {
             const warning = document.createElement("p");
             warning.className = "assistant-status";
@@ -369,7 +558,7 @@ const assistant = (() => {
             copy.append(warning);
           }
         }
-        article.append(label, copy);
+        article.append(copy);
         log.append(article);
       });
       // Scroll the transcript only. Reply completion must not move the page.
@@ -462,11 +651,11 @@ const assistant = (() => {
   }
 
   function selectTab(tab) {
+    renderOverview();
+    if (!["analysis", "chat"].includes(tab) || activeTab === tab) return;
     activeTab = tab;
     renderModelLabel();
     for (const name of ["analysis", "chat"]) {
-      byId(name + "-tab").setAttribute("aria-selected", String(name === tab));
-      byId(name + "-tab").tabIndex = name === tab ? 0 : -1;
       byId(name + "-pane").hidden = name !== tab;
     }
     clearTimeout(chatTimer);
@@ -480,12 +669,19 @@ const assistant = (() => {
     if (activeTab === "chat") { renderChat(); loadChat(); }
   }
 
-  function updatePositions(items) {
+  function updatePositions(items, symbol) {
+    // The portfolio summary must reflect the holdings sent by this refresh.
+    portfolioFeedback = null;
+    analysesLoaded = false;
     positions.clear();
     items.forEach((position) => positions.set(position.symbol, position));
+    positionsLoaded = true;
+    portfolioError = "";
+    if (symbol !== undefined) selectedSymbol = positions.has(symbol) ? symbol : "";
+    else if (!positions.has(selectedSymbol)) selectedSymbol = items[0]?.symbol || "";
     renderAnalysis();
     renderChat();
-    // The server decides which saved holdings need research; Explore stocks are excluded.
+    // The server queues research only for holdings that need a new assessment.
     loadAnalyses(items.length ? {} : undefined);
     if (activeTab === "chat") loadChat();
   }
@@ -493,16 +689,7 @@ const assistant = (() => {
   function init() {
     if (initialized) return;
     initialized = true;
-    byId("analysis-tab").addEventListener("click", () => selectTab("analysis"));
-    byId("chat-tab").addEventListener("click", () => selectTab("chat"));
-    document.querySelector(".assistant-tabs").addEventListener("keydown", (event) => {
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const tab = event.key === "Home" ? "analysis" : event.key === "End" ? "chat" : activeTab === "chat" ? "analysis" : "chat";
-      selectTab(tab);
-      byId(tab + "-tab").focus({ preventScroll: true });
-    });
+    byId("overview-add-stock").addEventListener("click", () => window.openStockSearch());
     byId("investment-goal-form").addEventListener("submit", saveGoal);
     byId("investment-goal").addEventListener("input", (event) => {
       goalDrafts.set(selectedSymbol, event.target.value);
@@ -527,5 +714,6 @@ const assistant = (() => {
     loadAnalyses();
   }
 
-  return { init, updatePositions, selectStock };
+  return { init, updatePositions, selectStock, selectTab, setPortfolioError, refreshForNewDay,
+    refreshConfiguration: () => loadAnalyses() };
 })();

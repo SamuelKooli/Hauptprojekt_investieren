@@ -35,7 +35,6 @@ const stockSearch = (() => {
     byId("search-status").classList.toggle("is-error", next === "error");
     byId("search-status").classList.toggle("is-silent", next === "results" && callbacks.isReady() && callbacks.getPositions().length < 30);
     byId("search-retry").hidden = next !== "error";
-    byId("search-hint").hidden = next !== "idle";
     byId("search-count").hidden = next !== "results";
     byId("search-count").textContent = results.length + (results.length === 1 ? " result" : " results");
     const suggestion = next === "results" ? results[0]?.matchedQuery : null;
@@ -223,6 +222,7 @@ const stockSearch = (() => {
     setState("loading", "Searching stocks…");
     try {
       const response = await fetch("/api/search?" + new URLSearchParams({ q: query }), { signal: request.signal, cache: "no-store" });
+      if (response.status === 401) accountUI.sessionExpired();
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Stock search is unavailable.");
       if (number !== requestNumber) return;
@@ -301,7 +301,7 @@ const stockSearch = (() => {
       if (!event.target.closest(".stock-search") && !byId("position-dialog").open) close();
     });
     document.addEventListener("keydown", (event) => {
-      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || byId("position-dialog").open ||
+      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || document.querySelector("dialog[open]") ||
           event.target.closest("input, textarea, select, [contenteditable]")) return;
       event.preventDefault();
       input.focus();

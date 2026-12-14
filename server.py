@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import CookieError, SimpleCookie
 import json
 import math
 from pathlib import Path
@@ -19,8 +20,13 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-from portfolio import PortfolioError, add_position, list_positions, normalize_symbol, update_goal, validate_position
+from portfolio import PortfolioError, add_position, list_positions, normalize_symbol, remove_position, update_goal, update_position, validate_position
 from ai_service import AIError, AIService
+from ai_budget import BudgetLedger
+import ai_provider
+from ai_provider import ClaudeProvider
+from accounts import AccountError, AccountStore
+from transactions import list_sales, record_sale
 from search_matching import matched_word, search_rank, search_text, swap_queries
 
 
@@ -36,16 +42,27 @@ STATIC_FILES = {
     "/portfolio.js": ("portfolio.js", "text/javascript"),
     "/stock-search.js": ("stock-search.js", "text/javascript"),
     "/assistant.js": ("assistant.js", "text/javascript"),
+    "/accounts.js": ("accounts.js", "text/javascript"),
+    "/sales.js": ("sales.js", "text/javascript"),
 }
 # A fixed set of locks coalesces requests without growing for every new symbol.
 FETCH_LOCKS = [threading.Lock() for _ in range(32)]
 SEARCH_CACHE = OrderedDict()
 SEARCH_LOCK = threading.Lock()
 AI_SERVICE_LOCK = threading.Lock()
+ACCOUNT_STORE_LOCK = threading.Lock()
 
 
 class MarketDataError(Exception):
     """The provider could not supply a usable quote and chart."""
+
+
+class ClaudeSettings:
+    """A verified replacement key lives only in this server process."""
+
+    def __init__(self):
+        self.api_key = None
+        self.update_lock = threading.Lock()
 
 
 def finite_number(value):
@@ -358,14 +375,20 @@ class AssetTrackerServer(ThreadingHTTPServer):
         super().server_bind()
 
     def server_close(self):
-        service = getattr(self, "ai_service", None)
-        if service is not None:
+        for service in getattr(self, "ai_services", {}).values():
             service.close()
         super().server_close()
 
 
 class AssetTrackerHandler(BaseHTTPRequestHandler):
-    def send_body(self, status, content_type, body):
+    def log_request(self, code="-", size="-"):
+        # A mistaken query string on the key endpoint must not reach the console.
+        if getattr(self, "path", "").partition("?")[0] == "/api/settings/claude":
+            self.log_message('"%s /api/settings/claude" %s %s', self.command, code, size)
+        else:
+            super().log_request(code, size)
+
+    def send_body(self, status, content_type, body, headers=None):
         if status >= 400:
             self.discard_rejected_body()
         self.send_response(status)
@@ -373,12 +396,17 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if content_type == "text/html":
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
     def discard_rejected_body(self):
         # Unread POST bytes can reset a Windows socket before its HTTP error arrives.
-        if self.command not in {"POST", "PUT"}:
+        if self.command not in {"POST", "PUT", "DELETE"}:
             return
         try:
             remaining = int(self.headers.get("Content-Length", "0")) - getattr(self, "body_bytes_read", 0)
@@ -401,11 +429,97 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
         self.body_bytes_read = len(body)
         return body
 
-    def send_json(self, status, payload):
-        self.send_body(status, "application/json", json.dumps(payload, allow_nan=False).encode("utf-8"))
+    def send_json(self, status, payload, headers=None):
+        self.send_body(status, "application/json", json.dumps(payload, allow_nan=False).encode("utf-8"), headers)
+
+    def account_store(self):
+        with ACCOUNT_STORE_LOCK:
+            if not hasattr(self.server, "account_store"):
+                self.server.account_store = AccountStore(getattr(self.server, "database", DATABASE))
+        return self.server.account_store
+
+    def session_cookie_name(self):
+        return f"asset_tracker_session_{self.server.server_port}"
+
+    def session_token(self):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+            value = cookie.get(self.session_cookie_name())
+            return value.value if value else ""
+        except CookieError:
+            return ""
+
+    def current_user(self):
+        if not hasattr(self, "request_user"):
+            self.request_user = self.account_store().authenticate(self.session_token())
+        return self.request_user
+
+    def private_database(self):
+        user = self.current_user()
+        if user is None:
+            raise AccountError("Please log in to use your portfolio.", status=401)
+        return self.account_store().database_for(user["id"])
+
+    def require_login(self):
+        try:
+            self.check_local_request()
+            self.private_database()
+            return True
+        except (AccountError, PortfolioError) as error:
+            self.send_json(error.status, {"error": str(error)})
+        except (sqlite3.Error, OSError):
+            self.send_json(500, {"error": "The account database could not be accessed."})
+        return False
+
+    def cookie_header(self, token="", max_age=7 * 86400):
+        cookie = SimpleCookie()
+        cookie[self.session_cookie_name()] = token
+        item = cookie[self.session_cookie_name()]
+        item["path"] = "/"
+        item["httponly"] = True
+        item["samesite"] = "Strict"
+        item["max-age"] = max_age
+        return item.OutputString()
+
+    def serve_auth(self, method, request):
+        try:
+            self.check_local_request()
+            if request.query:
+                raise AccountError("Authentication endpoints take no query parameters.")
+            store = self.account_store()
+            if method == "GET" and request.path == "/api/auth/session":
+                self.send_json(200, {"user": self.current_user(), "needsSetup": store.needs_setup()})
+                return
+            payload = self.read_json(limit=8192)
+            if request.path == "/api/auth/logout":
+                if payload:
+                    raise AccountError("Logout takes an empty JSON object.")
+                store.logout(self.session_token())
+                self.send_json(200, {"user": None}, {"Set-Cookie": self.cookie_header(max_age=0)})
+                return
+            if set(payload) != {"username", "password"}:
+                raise AccountError("Provide a username and password.")
+            if request.path == "/api/auth/register":
+                result = store.register(payload["username"], payload["password"])
+                status = 201
+            else:
+                result = store.login(payload["username"], payload["password"])
+                status = 200
+            self.send_json(status, {"user": result["user"], "importedLegacy": result.get("importedLegacy", False)},
+                           {"Set-Cookie": self.cookie_header(result["token"])})
+        except (AccountError, PortfolioError) as error:
+            self.send_json(error.status, {"error": str(error)})
+        except (sqlite3.Error, OSError):
+            self.send_json(500, {"error": "The account could not be accessed. Please try again."})
 
     def do_GET(self):
         request = urlsplit(self.path)
+        if request.path == "/api/auth/session":
+            self.serve_auth("GET", request)
+            return
+        if request.path.startswith("/api/") and request.path != "/api/health" and not self.require_login():
+            return
         if request.path == "/api/health":
             self.send_json(200, {"app": "asset-tracker"})
         elif request.path == "/api/chart":
@@ -414,12 +528,23 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
             self.serve_search(request.query)
         elif request.path == "/api/positions":
             try:
-                database = getattr(self.server, "database", DATABASE)
+                database = self.private_database()
                 self.send_json(200, {"positions": list_positions(database)})
             except (sqlite3.Error, OSError):
                 self.send_json(500, {"error": "The portfolio database could not be accessed."})
         elif request.path in {"/api/analyses", "/api/chat"}:
             self.serve_ai("GET", request)
+        elif request.path == "/api/settings/claude":
+            self.serve_claude_settings("GET", request)
+        elif request.path == "/api/sales":
+            try:
+                if request.query:
+                    raise PortfolioError("Sale history takes no query parameters.")
+                self.send_json(200, {"sales": list_sales(self.private_database())})
+            except PortfolioError as error:
+                self.send_json(error.status, {"error": str(error)})
+            except (sqlite3.Error, OSError):
+                self.send_json(500, {"error": "The sale history could not be accessed."})
         elif request.path in STATIC_FILES:
             filename, content_type = STATIC_FILES[request.path]
             try:
@@ -466,8 +591,28 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = urlsplit(self.path)
+        if request.path in {"/api/auth/register", "/api/auth/login", "/api/auth/logout"}:
+            self.serve_auth("POST", request)
+            return
+        if request.path.startswith("/api/") and not self.require_login():
+            return
+        if request.path == "/api/settings/claude":
+            self.serve_claude_settings("POST", request)
+            return
         if request.path in {"/api/analyses", "/api/chat"}:
             self.serve_ai("POST", request)
+            return
+        if request.path == "/api/sales":
+            try:
+                self.check_local_request()
+                if request.query:
+                    raise PortfolioError("Send sale details in the JSON body.")
+                result = record_sale(self.read_json(limit=8192), self.private_database())
+                self.send_json(201, result)
+            except PortfolioError as error:
+                self.send_json(error.status, {"error": str(error)})
+            except (sqlite3.Error, OSError):
+                self.send_json(500, {"error": "The sale could not be recorded. Please retry with the same request ID."})
             return
         if request.path != "/api/positions":
             self.send_json(404, {"error": "Page not found."})
@@ -487,8 +632,8 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
             self.connection.settimeout(10)
             payload = json.loads(self.read_body(length).decode("utf-8"))
             position = validate_position(payload)
-            database = getattr(self.server, "database", DATABASE)
-            chart = get_chart(position["symbol"], "1mo", database=database, require_identity=True)
+            database = self.private_database()
+            chart = get_chart(position["symbol"], "1mo", database=getattr(self.server, "database", DATABASE), require_identity=True)
             result = add_position(position, chart, database)
             self.send_json(201, {"position": result})
         except PortfolioError as error:
@@ -500,15 +645,88 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
         except (sqlite3.Error, OSError):
             self.send_json(500, {"error": "The portfolio could not be saved. Please try again."})
 
-    def ai_service(self):
-        # One scheduler per local server coalesces jobs from every browser tab.
+    def claude_settings(self):
         with AI_SERVICE_LOCK:
-            service = getattr(self.server, "ai_service", None)
-            if service is None:
-                database = getattr(self.server, "database", DATABASE)
-                service = AIService(database, lambda symbol, period: get_chart(symbol, period, database=database))
-                self.server.ai_service = service
-        return service
+            if not hasattr(self.server, "claude_settings"):
+                self.server.claude_settings = ClaudeSettings()
+            return self.server.claude_settings
+
+    def serve_claude_settings(self, method, request):
+        try:
+            self.check_local_request()
+            user = self.current_user()
+            if user is None:
+                raise AccountError("Please log in to manage Claude settings.", 401)
+            if request.query:
+                raise PortfolioError("Claude settings take no query parameters.")
+            can_manage = self.account_store().is_owner(user["id"])
+            if method == "GET":
+                self.send_json(200, {"canManage": can_manage})
+                return
+            if not can_manage:
+                raise AccountError("Only the first account can update this installation's Claude key.", 403)
+            payload = self.read_json(limit=8192)
+            if set(payload) != {"apiKey"} or not isinstance(payload["apiKey"], str):
+                raise PortfolioError("Provide the Anthropic API key in the apiKey field.")
+            api_key = payload["apiKey"]
+            if not 1 <= len(api_key) <= 1024 or any(not 33 <= ord(character) <= 126 for character in api_key):
+                raise PortfolioError("Enter a valid Anthropic API key without spaces or line breaks.")
+            settings = self.claude_settings()
+            if not settings.update_lock.acquire(blocking=False):
+                raise PortfolioError("Another Claude key check is running. Please wait and try again.", 409)
+            try:
+                # This also protects injected verifiers from accidentally sending
+                # a browser-entered secret through backend authentication overrides.
+                ai_provider.check_web_key_environment()
+                verifier = getattr(self.server, "claude_key_verifier", None) or ai_provider.verify_web_key
+                verifier(api_key)
+                # Network checks never hold the AI service lock. Publish only a
+                # successful key, refreshing old and future account providers together.
+                with AI_SERVICE_LOCK:
+                    providers = [getattr(self.server, "analysis_provider", None),
+                                 getattr(self.server, "chat_provider", None)]
+                    for service in getattr(self.server, "ai_services", {}).values():
+                        providers.extend((service.analysis_provider, service.chat_provider))
+                    for provider in providers:
+                        if isinstance(provider, ClaudeProvider):
+                            provider.api_key = api_key
+                    settings.api_key = api_key
+            finally:
+                settings.update_lock.release()
+            self.send_json(200, {"updated": True})
+        except (AccountError, PortfolioError) as error:
+            self.send_json(error.status, {"error": str(error)})
+        except ai_provider.WebKeyError as error:
+            self.send_json(error.status, {"error": str(error)})
+        except Exception:
+            # Unknown SDK or verifier exceptions may contain credentials. Never
+            # return their text, headers or upstream bodies to the browser or logs.
+            self.send_json(502, {"error": "The Claude key could not be verified. Check your connection and Anthropic API account, then try again."})
+
+    def ai_service(self):
+        # Private AI histories use the account's database. Pricing and limits stay shared.
+        user = self.current_user()
+        database = self.private_database()
+        settings = self.claude_settings()
+        with AI_SERVICE_LOCK:
+            if not hasattr(self.server, "ai_services"):
+                self.server.ai_services = {}
+            if user["id"] not in self.server.ai_services:
+                cache_database = getattr(self.server, "database", DATABASE)
+                if not hasattr(self.server, "shared_ai_budget"):
+                    self.server.shared_ai_budget = BudgetLedger(cache_database)
+                    self.server.ai_gate = threading.BoundedSemaphore(2)
+                budget = self.server.shared_ai_budget
+                analysis = getattr(self.server, "analysis_provider", None) or ClaudeProvider(
+                    api_key=settings.api_key, purpose="analysis", budget=budget)
+                chat = getattr(self.server, "chat_provider", None) or ClaudeProvider(
+                    api_key=settings.api_key, purpose="chat", budget=budget)
+                get_market = getattr(self.server, "ai_chart_provider", None) or (
+                    lambda symbol, period: get_chart(symbol, period, database=cache_database))
+                self.server.ai_services[user["id"]] = AIService(
+                    database, get_market, analysis_provider=analysis,
+                    chat_provider=chat, budget=budget, provider_gate=self.server.ai_gate)
+        return self.server.ai_services[user["id"]]
 
     def check_local_request(self):
         """Keep paid local endpoints unavailable to unrelated websites."""
@@ -570,6 +788,12 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         request = urlsplit(self.path)
+        if request.path.startswith("/api/") and not self.require_login():
+            return
+        position_match = re.fullmatch(r"/api/positions/([^/]+)", request.path)
+        if position_match:
+            self.serve_position_change("PUT", request, unquote(position_match[1]))
+            return
         match = re.fullmatch(r"/api/positions/([^/]+)/goal", request.path)
         if not match:
             self.send_json(404, {"error": "Page not found."})
@@ -581,7 +805,7 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
             payload = self.read_json(limit=8192)
             if set(payload) != {"investmentGoal"}:
                 raise PortfolioError("Provide an investmentGoal field.")
-            database = getattr(self.server, "database", DATABASE)
+            database = self.private_database()
             position = update_goal(unquote(match[1]), payload["investmentGoal"], database)
             self.ai_service().ensure_analyses([position["symbol"]])
             self.send_json(200, {"position": position})
@@ -589,6 +813,33 @@ class AssetTrackerHandler(BaseHTTPRequestHandler):
             self.send_json(error.status, {"error": str(error)})
         except (sqlite3.Error, OSError):
             self.send_json(500, {"error": "The investment goal could not be saved. Please try again."})
+
+
+    def do_DELETE(self):
+        request = urlsplit(self.path)
+        if request.path.startswith("/api/") and not self.require_login():
+            return
+        match = re.fullmatch(r"/api/positions/([^/]+)", request.path)
+        if not match:
+            self.send_json(404, {"error": "Page not found."})
+            return
+        self.serve_position_change("DELETE", request, unquote(match[1]))
+
+    def serve_position_change(self, method, request, symbol):
+        try:
+            self.check_local_request()
+            if request.query:
+                raise PortfolioError("Send the position revision and correction in the JSON body.")
+            payload = self.read_json(limit=8192)
+            database = self.private_database()
+            if method == "PUT":
+                self.send_json(200, {"position": update_position(symbol, payload, database)})
+            else:
+                self.send_json(200, {"removed": remove_position(symbol, payload, database)})
+        except PortfolioError as error:
+            self.send_json(error.status, {"error": str(error)})
+        except (sqlite3.Error, OSError):
+            self.send_json(500, {"error": "The position could not be changed. Reload your portfolio and try again."})
 
 
 def tracker_is_running(port):

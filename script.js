@@ -1,12 +1,5 @@
-// Exploration stocks are not holdings. Saved positions are loaded from SQLite.
-const exploreStocks = [
-  { symbol: "AAPL", name: "Apple" },
-  { symbol: "MSFT", name: "Microsoft" },
-  { symbol: "NVDA", name: "NVIDIA" },
-  { symbol: "AMZN", name: "Amazon" },
-  { symbol: "GOOGL", name: "Alphabet" }
-];
-let stocks = [...exploreStocks];
+// The selector and chart use only the signed-in account's saved positions.
+let stocks = [];
 
 const byId = (id) => document.getElementById(id);
 const rangeButtons = document.querySelectorAll("[data-range]");
@@ -18,52 +11,77 @@ let currentChart = null;
 
 // A native select keeps all company names available without a permanent list.
 function renderStockOptions() {
-  const select = byId("stock-select");
-  select.replaceChildren();
-  for (const [label, owned] of [["Portfolio", true], ["Explore", false]]) {
-    const matches = stocks.filter((stock) => Boolean(stock.position) === owned);
-    if (!matches.length) continue;
-    const group = document.createElement("optgroup");
-    group.label = label;
-    matches.forEach((stock) => {
+  for (const id of ["stock-select", "research-stock"]) {
+    const select = byId(id);
+    if (!select) continue;
+    select.replaceChildren();
+    for (const stock of stocks) {
       const option = document.createElement("option");
       option.value = stock.symbol;
-      option.textContent = stock.name + " (" + stock.symbol + ")";
-      group.append(option);
-    });
-    select.append(group);
+      option.textContent = stock.symbol + " · " + stock.name;
+      select.append(option);
+    }
+    select.value = stocks[selectedIndex]?.symbol || "";
+    select.disabled = !stocks.length;
   }
-  select.value = stocks[selectedIndex].symbol;
+  byId("previous").disabled = byId("next").disabled = stocks.length < 2;
 }
 
 function applyPositions(positions, preferredSymbol) {
   const previousSymbol = stocks[selectedIndex]?.symbol;
-  const owned = positions.map((position) => ({
-    symbol: position.symbol, name: position.name, position
-  }));
-  stocks = [...owned, ...exploreStocks.filter((stock) => !owned.some((item) => item.symbol === stock.symbol))];
+  stocks = positions;
   selectedIndex = Math.max(0, stocks.findIndex((stock) => stock.symbol === (preferredSymbol || previousSymbol)));
   renderStockOptions();
+  byId("empty-portfolio").hidden = stocks.length > 0;
+  byId("market-data").hidden = byId("quote-footer").hidden = !stocks.length;
+  assistant.updatePositions(positions, stocks[selectedIndex]?.symbol || "");
+  if (!stocks.length) {
+    // Discard a delayed refresh if the last holding was sold or removed.
+    requestNumber++;
+    pendingRequest?.abort();
+    pendingRequest = null;
+    clearQuote();
+    sales.selectStock("", null);
+    byId("stock-symbol").textContent = "";
+    byId("stock-position").textContent = "";
+    byId("position-summary").hidden = true;
+    byId("refresh").disabled = true;
+    byId("market-data").setAttribute("aria-busy", "false");
+    document.querySelector(".detail-panel").dataset.loading = "false";
+    return;
+  }
   updateSelection();
-  assistant.updatePositions(positions);
+  // When the displayed holding disappears, show the next holding as its quote loads.
+  if (!stocks.some((stock) => stock.symbol === byId("stock-symbol").textContent)) {
+    clearQuote();
+    commitCompany(stocks[selectedIndex], null);
+  }
   // Rebuilding the portfolio must also replace any request for the previous selection.
   if (pendingRequest || !currentChart || stocks[selectedIndex].symbol !== currentChart.data.symbol) loadMarketData();
-  else commitCompany(stocks[selectedIndex], 1);
+  else commitCompany(stocks[selectedIndex]);
 }
 
-function selectSymbol(symbol) {
+function selectSymbol(symbol, { view = null, focus = true } = {}) {
   const index = stocks.findIndex((stock) => stock.symbol === symbol);
-  if (index < 0) return;
+  if (index < 0) return false;
+  if (view) selectWorkspaceView(view);
   selectStock(index);
-  byId("stock-select").focus({ preventScroll: true });
+  if (focus) {
+    const workspaceView = document.querySelector(".workspace").dataset.view;
+    const select = byId(["research", "chat"].includes(workspaceView) ? "research-stock" : "stock-select");
+    if (workspaceView !== "overview") select?.focus({ preventScroll: true });
+  }
+  return true;
 }
 
 function updateSelection() {
   const stock = stocks[selectedIndex];
   byId("stock-select").value = stock.symbol;
+  if (byId("research-stock")) byId("research-stock").value = stock.symbol;
   rangeButtons.forEach((button) => {
     button.setAttribute("aria-pressed", String(button.dataset.range === selectedRange));
   });
+  byId("compact-range").value = selectedRange;
   updateIndicators();
 }
 
@@ -72,30 +90,37 @@ function updateIndicators() {
     document.querySelector('[data-range][aria-pressed="true"]'));
 }
 
-function commitCompany(stock, direction) {
+function commitCompany(stock, quote = currentChart?.data) {
   const changed = byId("stock-symbol").textContent !== stock.symbol;
   byId("company-name").textContent = stock.name;
   byId("company-name").title = stock.name;
   byId("stock-symbol").textContent = stock.symbol;
-  assistant.selectStock(stock.symbol);
   byId("stock-position").textContent = String(stocks.findIndex((item) => item.symbol === stock.symbol) + 1).padStart(2, "0") + " / " + String(stocks.length).padStart(2, "0");
-  renderPositionSummary(stock.symbol);
-  if (changed) motion.revealDetails(direction);
+  renderPositionSummary(stock.symbol, quote);
+  sales.selectStock(stock.symbol, quote);
+  if (changed) motion.revealDetails();
 }
 
-function selectStock(index, direction = index >= selectedIndex ? 1 : -1) {
-  if (index === selectedIndex && (pendingRequest || currentChart?.data.symbol === stocks[index].symbol)) return;
+function selectStock(index) {
+  const stock = stocks[index];
+  if (!stock) return;
+  const alreadyLoadingOrShown = index === selectedIndex && (pendingRequest || currentChart?.data.symbol === stock.symbol);
   selectedIndex = index;
   updateSelection();
-  loadMarketData({ direction });
+  // Research follows the saved selection immediately, even when its quote fails.
+  assistant.selectStock(stock.symbol);
+  if (alreadyLoadingOrShown) return;
+  loadMarketData();
 }
 
 function navigateStock(direction) {
-  selectStock((selectedIndex + direction + stocks.length) % stocks.length, direction);
+  if (stocks.length < 2) return;
+  selectStock((selectedIndex + direction + stocks.length) % stocks.length);
 }
 
 // Requests are cancelled on every selection change. Late responses cannot replace a newer chart.
-async function loadMarketData({ direction = 1, background = false } = {}) {
+async function loadMarketData({ background = false } = {}) {
+  if (!stocks.length) return;
   if (pendingRequest) pendingRequest.abort();
   const controller = new AbortController();
   pendingRequest = controller;
@@ -141,6 +166,7 @@ async function loadMarketData({ direction = 1, background = false } = {}) {
       signal: controller.signal,
       cache: "no-store"
     });
+    if (response.status === 401) accountUI.sessionExpired();
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Market data could not be loaded.");
     if (number !== requestNumber) return;
@@ -152,9 +178,9 @@ async function loadMarketData({ direction = 1, background = false } = {}) {
     window.clearTimeout(loadingDelay);
     byId("market-data").classList.remove("is-pending");
     byId("chart-content").dataset.waiting = "false";
-    commitCompany(stock, direction);
-    renderQuote(data, direction);
-    renderChart(data);
+    commitCompany(stock, data);
+    renderQuote(data, !isRefresh);
+    renderChart(data, !isRefresh);
     byId("chart-message").hidden = true;
     byId("chart-content").hidden = false;
     byId("chart-content").setAttribute("aria-hidden", "false");
@@ -178,14 +204,8 @@ async function loadMarketData({ direction = 1, background = false } = {}) {
       byId("data-status").textContent = "Update failed. Showing previously loaded data. " + message;
       byId("data-status").classList.add("is-stale");
     } else {
-      currentChart = null;
-      motion.clearChart();
-      commitCompany(stock, direction);
-      motion.clearPrice(byId("price"));
-      byId("price").textContent = "—";
-      byId("change").textContent = "—";
-      byId("change").className = "change neutral";
-      byId("quote-time").textContent = "Latest available data · May be delayed";
+      clearQuote();
+      commitCompany(stock);
       byId("chart-content").hidden = true;
       byId("chart-message").hidden = false;
       byId("chart-message").classList.add("is-error");
@@ -207,6 +227,19 @@ async function loadMarketData({ direction = 1, background = false } = {}) {
   }
 }
 
+function clearQuote() {
+  currentChart = null;
+  motion.clearChart();
+  motion.clearPrice(byId("price"));
+  hideTooltip();
+  byId("price").textContent = "—";
+  byId("currency").textContent = "";
+  byId("change").textContent = "—";
+  byId("change").className = "change neutral";
+  byId("quote-time").textContent = "";
+  byId("chart-content").hidden = true;
+}
+
 function formatDate(timestamp, timeZone, options) {
   return new Intl.DateTimeFormat("en-GB", { ...options, timeZone }).format(new Date(timestamp * 1000));
 }
@@ -218,20 +251,43 @@ function formatMoney(value, currency) {
   }).format(value);
 }
 
-function renderPositionSummary(symbol) {
+function positionMarketValue(quantity, price) {
+  if (!/^\d+(?:\.\d+)?$/.test(String(quantity)) || !Number.isFinite(Number(quantity)) || Number(quantity) <= 0 ||
+      !Number.isFinite(price) || price < 0) return null;
+
+  // Multiply decimal digits exactly, preserving cents for fractional or large holdings.
+  function decimalParts(value) {
+    const [coefficient, exponent = "0"] = String(value).toLowerCase().split("e");
+    const [whole, fraction = ""] = coefficient.split(".");
+    return { digits: BigInt(whole + fraction), places: fraction.length - Number(exponent) };
+  }
+  const shares = decimalParts(quantity);
+  const quote = decimalParts(price);
+  const places = shares.places + quote.places;
+  const digits = (shares.digits * quote.digits).toString();
+  if (places <= 0) return digits + "0".repeat(-places);
+  const padded = digits.padStart(places + 1, "0");
+  return padded.slice(0, -places) + "." + padded.slice(-places);
+}
+
+function renderPositionSummary(symbol, quote = currentChart?.data) {
   const position = portfolio.getPosition(symbol);
   byId("position-summary").hidden = !position;
   if (!position) return;
   byId("holding-quantity").textContent = new Intl.NumberFormat("en-US", { maximumFractionDigits: 8 }).format(position.quantity);
+  // The market value uses the quote currency, independently of the purchase currency.
+  const value = quote?.symbol === symbol ? positionMarketValue(position.quantity, quote.price) : null;
+  byId("holding-value-label").textContent = "Market value" + (value !== null ? " (" + quote.currency + ")" : "");
+  byId("holding-value").textContent = value !== null ? formatMoney(value, quote.currency) : "—";
   byId("holding-price-label").textContent = "Average cost (" + position.currency + ")";
   byId("holding-cost-label").textContent = "Invested (" + position.currency + ")";
   byId("holding-price").textContent = formatMoney(position.averagePrice, position.currency);
   byId("holding-cost").textContent = formatMoney(position.costBasis, position.currency);
 }
 
-function renderQuote(data, direction) {
+function renderQuote(data, animate) {
   byId("currency").textContent = data.currency;
-  motion.replacePrice(byId("price"), formatMoney(data.price, data.currency), direction);
+  motion.replacePrice(byId("price"), formatMoney(data.price, data.currency), { animate });
   const hasChange = Number.isFinite(data.change) && Number.isFinite(data.changePercent);
   const change = byId("change");
   change.className = "change";
@@ -250,61 +306,145 @@ function renderQuote(data, direction) {
   }) + " · May be delayed";
 }
 
-// Plot every returned observation against its real timestamp and price.
-// Padding prevents the highest and lowest prices from touching the chart edges.
-function renderChart(data) {
+function priceScale(prices, currency) {
+  let low = prices[0], high = prices[0];
+  for (const price of prices) {
+    low = Math.min(low, price);
+    high = Math.max(high, price);
+  }
+  const span = high - low;
+  const currencyDigits = new Intl.NumberFormat("en-US", { style: "currency", currency }).resolvedOptions().maximumFractionDigits;
+  // Flat histories need a visible scale, but low-priced stocks must not inherit
+  // a whole-cent margin that would hide their actual movement.
+  const padding = span > 0 ? Math.max(span * .08, Math.abs(high) * Number.EPSILON * 8)
+    : Math.max(Math.abs(high) * .005, high === 0 ? 10 ** -currencyDigits : 0);
+  const bottom = low >= 0 ? Math.max(0, low - padding) : low - padding;
+  const top = high + padding;
+  const roughStep = (top - bottom) / 4;
+  const magnitude = 10 ** Math.floor(Math.log10(roughStep));
+  const fraction = roughStep / magnitude;
+  const niceFraction = [1, 2, 2.5, 5, 10].reduce((best, candidate) =>
+    Math.abs(candidate - fraction) < Math.abs(best - fraction) ? candidate : best);
+  const step = Number((niceFraction * magnitude).toPrecision(12));
+  const ticks = [];
+  const firstTick = Math.ceil(bottom / step);
+  for (let index = 0; index < 10; index++) {
+    const value = (firstTick + index) * step;
+    if (value > top + step * 1e-8) break;
+    if (value >= bottom) ticks.push(Math.abs(value) < step * 1e-8 ? 0 : value);
+  }
+  return { bottom, top, step, ticks };
+}
+
+function tickDecimals(step) {
+  for (let digits = 0; digits < 18; digits++) {
+    if (Math.abs(step - Number(step.toFixed(digits))) < step * 1e-8) return digits;
+  }
+  return 18;
+}
+
+function priceTickFormatter(scale) {
+  const largest = Math.max(Math.abs(scale.bottom), Math.abs(scale.top));
+  // A shared suffix keeps large values short. Avoid compact rounding when it
+  // would turn distinct nearby prices into identical labels such as "1M".
+  const units = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]];
+  const compact = units.find(([value]) => largest >= value && scale.step / value >= .001);
+  if (compact) {
+    const [unit, suffix] = compact;
+    const decimals = tickDecimals(scale.step / unit);
+    return (value) => (value / unit).toLocaleString("en-US", {
+      minimumFractionDigits: decimals, maximumFractionDigits: decimals
+    }) + suffix;
+  }
+  if (largest > 0 && largest < .0001) {
+    const exponent = Math.floor(Math.log10(largest));
+    const unit = 10 ** exponent;
+    const decimals = tickDecimals(scale.step / unit);
+    return (value) => value === 0 ? "0" : (value / unit).toFixed(decimals) + "e" + exponent;
+  }
+  const decimals = tickDecimals(scale.step);
+  return (value) => value.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+}
+
+// Every returned sample keeps its real timestamp and price; only the axes are rounded.
+function renderChart(data, animate = true) {
   const points = data.points;
   const prices = points.map((point) => point.close);
-  const low = Math.min(...prices);
-  const high = Math.max(...prices);
-  const padding = Math.max((high - low) * 0.12, high * 0.001, 0.01);
-  const bottom = low - padding;
-  const top = high + padding;
+  const scale = priceScale(prices, data.currency);
   const firstTime = points[0].time;
   const lastTime = points[points.length - 1].time;
   const coordinates = points.map((point) => ({
-    x: (point.time - firstTime) / (lastTime - firstTime) * 900,
-    y: (top - point.close) / (top - bottom) * 300
+    x: lastTime === firstTime ? 450 : (point.time - firstTime) / (lastTime - firstTime) * 900,
+    y: (scale.top - point.close) / (scale.top - scale.bottom) * 300
   }));
-  byId("chart-content").classList.toggle("is-negative", prices[prices.length - 1] < prices[0]);
-  byId("chart-title").textContent = stocks[selectedIndex].name + ": " + points.length +
+  byId("chart-title").textContent = (stocks[selectedIndex]?.name || data.name || data.symbol) + ": " + points.length +
     " price observations, from " + formatMoney(prices[0], data.currency) + " to " +
     formatMoney(prices[prices.length - 1], data.currency) + ".";
   currentChart = { data, coordinates };
-  renderAxes(data, top, bottom);
-  motion.chart(coordinates);
+  renderAxes(data, scale);
+  motion.chart(coordinates, { animate });
 }
 
-function renderAxes(data, top, bottom) {
+function renderAxes(data, scale) {
   const priceAxis = byId("price-axis");
   const dateAxis = byId("date-axis");
   priceAxis.replaceChildren();
   dateAxis.replaceChildren();
-  const decimals = Math.min(6, Math.max(2, Math.ceil(-Math.log10((top - bottom) / 4)) + 1));
-  for (let index = 0; index < 5; index++) {
+  const formatTick = priceTickFormatter(scale);
+  const labels = scale.ticks.map(formatTick);
+  byId("chart-container").style.setProperty("--price-axis-width", Math.max(5, ...labels.map((text) => text.length + 1)) + "ch");
+  const gridLines = [];
+  scale.ticks.forEach((value, index) => {
+    const top = (scale.top - value) / (scale.top - scale.bottom) * 100;
     const label = document.createElement("span");
-    label.textContent = (top - (top - bottom) * index / 4).toLocaleString("en-US", {
-      minimumFractionDigits: decimals, maximumFractionDigits: decimals
-    });
+    label.textContent = labels[index];
+    label.style.top = top + "%";
     priceAxis.append(label);
-  }
+    gridLines.push("M0 " + (top * 3).toFixed(3) + "H900");
+  });
+  byId("chart-grid-path").setAttribute("d", gridLines.join(" "));
 
-  // Label actual observations so weekends and market closing hours aren't invented.
-  for (let index = 0; index < 4; index++) {
-    const point = data.points[Math.round(index * (data.points.length - 1) / 3)];
-    const first = data.points[0].time;
-    const last = data.points[data.points.length - 1].time;
+  const points = data.points;
+  const first = points[0].time;
+  const last = points[points.length - 1].time;
+  const dateLabels = new Map();
+  const position = (index) => last === first ? .5 : (points[index].time - first) / (last - first);
+  function addDateLabel(fraction, className, minimumGap = 0) {
+    const target = first + (last - first) * fraction;
+    let nearest = 0;
+    points.forEach((point, index) => {
+      if (Math.abs(point.time - target) < Math.abs(points[nearest].time - target)) nearest = index;
+    });
+    if (dateLabels.has(nearest) || [...dateLabels.keys()].some((index) => Math.abs(position(index) - position(nearest)) < minimumGap)) return;
+    dateLabels.set(nearest, className);
+  }
+  // Responsive classes can hide intermediate dates without a resize listener.
+  // Pick actual observations by elapsed time and avoid overlapping clustered dates.
+  addDateLabel(0, "date-axis-endpoint");
+  addDateLabel(1, "date-axis-endpoint");
+  addDateLabel(.5, "date-axis-middle", .22);
+  addDateLabel(.25, "date-axis-desktop", .16);
+  addDateLabel(.75, "date-axis-desktop", .16);
+  const firstDay = formatDate(first, data.timezone, { year: "numeric", month: "numeric", day: "numeric" });
+  const lastDay = formatDate(last, data.timezone, { year: "numeric", month: "numeric", day: "numeric" });
+  const intraday = data.range === "1d" || firstDay === lastDay;
+  const crossesYear = formatDate(first, data.timezone, { year: "numeric" }) !== formatDate(last, data.timezone, { year: "numeric" });
+  const dateOptions = intraday ? { hour: "2-digit", minute: "2-digit", ...(last - first < 120 ? { second: "2-digit" } : {}) }
+    : { day: "numeric", month: "short", ...(crossesYear ? { year: "2-digit" } : {}) };
+  for (const [index, className] of [...dateLabels].sort(([left], [right]) => left - right)) {
     const label = document.createElement("span");
-    label.style.left = ((point.time - first) / (last - first) * 100) + "%";
-    label.textContent = formatDate(point.time, data.timezone,
-      selectedRange === "1d" ? { hour: "2-digit", minute: "2-digit" } : { day: "numeric", month: "short" });
+    label.className = className;
+    label.style.left = (position(index) * 100) + "%";
+    label.textContent = formatDate(points[index].time, data.timezone, dateOptions);
+    if (dateLabels.size === 1) label.style.transform = "translateX(-50%)";
     dateAxis.append(label);
   }
 }
 
 function showTooltip(event) {
-  if (!currentChart || motion.isChartAnimating() || pendingRequest) return;
+  if (!currentChart || pendingRequest) return;
   const bounds = byId("plot").getBoundingClientRect();
+  if (!bounds.width || !bounds.height) return;
   const x = Math.max(0, Math.min(900, (event.clientX - bounds.left) / bounds.width * 900));
   const { data, coordinates } = currentChart;
   let index = 0;
@@ -323,8 +463,9 @@ function showTooltip(event) {
   byId("tooltip-price").textContent = formatMoney(data.points[index].close, data.currency);
   const tooltip = byId("chart-tooltip");
   tooltip.hidden = false;
-  const halfWidth = tooltip.offsetWidth / 2 + 5;
-  tooltip.style.left = Math.max(halfWidth, Math.min(bounds.width - halfWidth, point.x / 900 * bounds.width)) + "px";
+  const edgeSpace = tooltip.offsetWidth / 2 + 4;
+  const anchor = point.x / 900 * bounds.width;
+  tooltip.style.left = Math.max(edgeSpace, Math.min(bounds.width - edgeSpace, anchor)) + "px";
 }
 
 function hideTooltip() {
@@ -332,19 +473,110 @@ function hideTooltip() {
   byId("chart-tooltip").hidden = true;
 }
 
+// Native fullscreen also works on the sign-in screen and follows the browser's Escape key.
+function initFullscreen() {
+  const button = byId("fullscreen-toggle");
+  const status = byId("fullscreen-status");
+  if (!document.fullscreenEnabled || typeof document.documentElement.requestFullscreen !== "function" ||
+      typeof document.exitFullscreen !== "function") return;
+  let pending = false;
+
+  function updateButton() {
+    const active = Boolean(document.fullscreenElement);
+    const label = active ? "Exit full screen" : "Enter full screen";
+    button.hidden = !document.fullscreenEnabled;
+    button.disabled = pending;
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.setAttribute("aria-pressed", String(active));
+    byId("fullscreen-label").textContent = active ? "Exit full screen" : "Full screen";
+    byId("fullscreen-icon").setAttribute("d", active
+      ? "M3 8h5V3M21 8h-5V3M16 21v-5h5M8 21v-5H3"
+      : "M8 3H3v5M16 3h5v5M21 16v5h-5M8 21H3v-5");
+  }
+
+  document.addEventListener("fullscreenchange", () => {
+    status.hidden = true;
+    status.textContent = "";
+    updateButton();
+  });
+  button.addEventListener("click", async () => {
+    if (pending) return;
+    pending = true;
+    status.hidden = true;
+    status.textContent = "";
+    updateButton();
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await document.documentElement.requestFullscreen();
+    } catch {
+      status.textContent = "Full screen is unavailable right now. Try again.";
+      status.hidden = false;
+    } finally {
+      pending = false;
+      updateButton();
+    }
+  });
+  updateButton();
+}
+
+// Every view shares the same saved stock selection and keeps its drafts and history.
+function selectWorkspaceView(view) {
+  if (!["overview", "chart", "position", "research", "chat"].includes(view)) return;
+  document.querySelector(".workspace").dataset.view = view;
+  document.querySelectorAll(".workspace-switch button[data-view]").forEach((button) => {
+    button.setAttribute("aria-pressed", String(button.dataset.view === view));
+  });
+  // Move the existing refresh action next to the plot while the chart is open.
+  const refresh = byId("refresh");
+  if (view === "chart") byId("market-controls").append(refresh);
+  else if (refresh.parentElement !== byId("private-header")) byId("private-header").prepend(refresh);
+  // Leaving Chat stops its polling without changing the saved conversation scope.
+  assistant.selectTab(view === "chat" ? "chat" : "analysis");
+  byId("assistant-title").textContent = view === "chat" ? "Chat" : "Research";
+  byId("market-panel").scrollTop = 0;
+  hideTooltip();
+  if (view === "chart") updateIndicators();
+}
+
+document.querySelectorAll(".workspace-switch button[data-view]").forEach((button) => {
+  button.addEventListener("click", () => selectWorkspaceView(button.dataset.view));
+});
+document.querySelector(".brand").addEventListener("click", (event) => {
+  if (!accountUI.isAuthenticated() || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  selectWorkspaceView("overview");
+});
+
+initFullscreen();
 byId("previous").addEventListener("click", () => navigateStock(-1));
+function openStockSearch() {
+  const search = byId("stock-search");
+  search.focus();
+  search.select();
+}
+
+byId("add-stock").addEventListener("click", openStockSearch);
+byId("find-first-stock").addEventListener("click", openStockSearch);
 byId("next").addEventListener("click", () => navigateStock(1));
 byId("stock-select").addEventListener("change", (event) => selectSymbol(event.target.value));
+byId("research-stock")?.addEventListener("change", (event) => selectSymbol(event.target.value));
 byId("refresh").addEventListener("click", () => loadMarketData());
+function selectRange(range) {
+  if (!stocks.length || selectedRange === range) return;
+  selectedRange = range;
+  updateSelection();
+  loadMarketData();
+}
+
+// A short phone window uses a native picker with the same four ranges.
+const compactRange = byId("compact-range");
 rangeButtons.forEach((button) => {
-  button.addEventListener("click", () => {
-    if (selectedRange === button.dataset.range) return;
-    const direction = [...rangeButtons].indexOf(button) > [...rangeButtons].findIndex((item) => item.dataset.range === selectedRange) ? 1 : -1;
-    selectedRange = button.dataset.range;
-    updateSelection();
-    loadMarketData({ direction });
-  });
+  compactRange.add(new Option(button.textContent, button.dataset.range));
+  button.addEventListener("click", () => selectRange(button.dataset.range));
 });
+compactRange.value = selectedRange;
+compactRange.addEventListener("change", () => selectRange(compactRange.value));
 byId("plot").addEventListener("pointermove", showTooltip);
 byId("plot").addEventListener("pointerdown", showTooltip);
 byId("plot").addEventListener("pointerleave", hideTooltip);
@@ -352,8 +584,8 @@ byId("plot").addEventListener("pointercancel", hideTooltip);
 
 // Keep typing and native button keyboard controls intact.
 document.addEventListener("keydown", (event) => {
-  if (byId("position-dialog").open || event.altKey || event.ctrlKey || event.metaKey ||
-      event.target.closest("input, textarea, select, [contenteditable], .stock-search, .assistant-panel")) return;
+  if (!["chart", "position"].includes(document.querySelector(".workspace").dataset.view) || stocks.length < 2 || !accountUI.isAuthenticated() || document.querySelector("dialog[open]") || event.altKey || event.ctrlKey || event.metaKey ||
+      event.target.closest("input, textarea, select, [contenteditable], .stock-search, .assistant-panel, .workspace-switch")) return;
   if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
     event.preventDefault();
     navigateStock(event.key === "ArrowLeft" ? -1 : 1);
@@ -362,15 +594,30 @@ document.addEventListener("keydown", (event) => {
 
 // Refresh while the page is visible; the backend's SQLite cache limits provider calls.
 window.setInterval(() => {
-  if (!document.hidden && !pendingRequest && location.protocol !== "file:") loadMarketData({ background: true });
+  if (!accountUI.isAuthenticated() || document.hidden || location.protocol === "file:") return;
+  assistant.refreshForNewDay();
+  if (!pendingRequest) loadMarketData({ background: true });
 }, 60000);
 
-renderStockOptions();
-updateSelection();
 const indicatorObserver = new ResizeObserver(updateIndicators);
 indicatorObserver.observe(document.querySelector(".range-picker"));
+
+// The SVG stretches separately on each axis. Keep the two dots round at any plot size.
+const plotObserver = new ResizeObserver(([entry]) => {
+  hideTooltip();
+  const { width, height } = entry.contentRect;
+  if (!width || !height) return;
+  const viewBox = byId("chart").viewBox.baseVal;
+  for (const id of ["chart-endpoint", "cursor-dot"]) {
+    const dot = byId(id);
+    dot.setAttribute("rx", 4 * viewBox.width / width);
+    dot.setAttribute("ry", 4 * viewBox.height / height);
+  }
+});
+plotObserver.observe(byId("plot"));
 motion.enterPage();
-assistant.init();
-portfolio.init({ onChange: applyPositions, onSelect: selectSymbol }).finally(() => {
-  if (!currentChart && !pendingRequest) loadMarketData();
+accountUI.init(() => {
+  assistant.init();
+  sales.init();
+  portfolio.init({ onChange: applyPositions, onSelect: selectSymbol, onLoadError: assistant.setPortfolioError });
 });

@@ -42,7 +42,7 @@ class RecordingSDK:
         if self.replies:
             return self.replies.pop(0)
         return SimpleNamespace(
-            content=[{"type": "text", "text": "Mixed. This is an isolated routing test.", "citations": [{
+            content=[{"type": "text", "text": "Hold — This is an isolated routing test.", "citations": [{
                 "type": "web_search_result_location", "url": "https://example.com/filing",
                 "title": "Test filing", "encrypted_index": "test-index",
             }]}],
